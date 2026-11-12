@@ -1,11 +1,18 @@
-# Streamlined handwritten math atomic dataset loader (MNIST, EMNIST ByClass, HASYv2)
-# Automatically downloads, filters, normalizes, and caches the 26 atomic symbol classes.
+# Streamlined handwritten math dataset loader for atomic symbols:
+#   - load_atomic_dataset(images_per_class)
+#
+# Automatically downloads, filters, normalizes, and caches MNIST, EMNIST ByClass,
+# HASYv2, CROHME+, and MathWriting 2024 using fixed defaults.
 
 from collections import Counter, defaultdict
 from pathlib import Path
 import csv
+import json
+import os
 import tarfile
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 
 import cv2
 import numpy as np
@@ -21,6 +28,10 @@ ATOMIC_CLASSES = [
 ]
 ATOMIC_TO_IDX = {sym: i for i, sym in enumerate(ATOMIC_CLASSES)}
 
+# Allowed symbols when filtering full LaTeX equations
+ALLOWED_ATOM_CHARS = set("0123456789abcenxyz+-*=()")
+ALLOWED_CMDS = {"\\ast", "\\cdot", "\\div", "\\frac", "\\sqrt"}
+
 # Maps HASYv2 and CROHME+ symbol strings to canonical atomic labels
 SYMBOL_MAP = {
     **{c: c for c in "0123456789abcenxyz+-=()"},
@@ -33,9 +44,12 @@ SYMBOL_MAP = {
 # Fixed cache paths and archive download URLs
 RAW_DIR = Path("data/raw_downloads")
 ATOMIC_NPZ = Path("data/mega_atomic/mega_dataset_simple.npz")
+FILTERED_DIR = Path("data/filtered_equations")
 
 URLS = {
     "hasyv2": "https://zenodo.org/records/259444/files/HASYv2.tar.bz2?download=1",
+    "crohme": "https://zenodo.org/api/records/14968570/files/CROHME+.zip/content",
+    "mathwriting": "https://storage.googleapis.com/mathwriting_data/mathwriting-2024.tgz",
 }
 
 
@@ -84,9 +98,19 @@ def _ensure_hasyv2():
     return next(target.rglob("hasy-data-labels.csv")).parent
 
 
+# Finds a local copy of CROHME+.zip or mathwriting-2024.tgz, or downloads it
+# Params: name is "crohme" or "mathwriting"
+# Returns: Path to the local archive
+def _ensure_archive(name):
+    filename = "CROHME+.zip" if name == "crohme" else "mathwriting-2024.tgz"
+    # Check repo root and raw cache directory before downloading
+    for cand in (Path(filename), RAW_DIR / filename, Path(__file__).resolve().parent / filename):
+        if cand.exists() and cand.stat().st_size > 0:
+            return cand
+    return _download(URLS[name], RAW_DIR / filename, name.upper())
 
 
-# --- 3. Image preprocessing and stroke harmonization ---
+# --- 3. Image preprocessing and InkML rendering ---
 
 # Crops an ink-high image tightly around foreground pixels
 # Params: img is 2D float32 [0,1], threshold is ink cutoff, margin is border pixels to keep
@@ -161,9 +185,130 @@ def _normalize_glyph(ink, is_dot=False):
     return np.clip(out, 0.0, 1.0).astype(np.float32), raw_w, raw_h
 
 
+# Parses an InkML file path or XML bytes into 2D strokes and its top-level LaTeX label
+# Params: source is a Path/str or raw XML bytes, want_strokes toggles stroke parsing
+# Returns: (strokes, label) where strokes is a list of (N, 2) float32 arrays
+def _parse_inkml(source, want_strokes=True):
+    raw = source if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        return [], None
+
+    # Read ONLY direct children of <ink> so nested CROHME+ <traceGroup> tags don't overwrite truth
+    anns, strokes = {}, []
+    for elem in root:
+        tag = elem.tag.split("}")[-1]
+        if tag == "annotation" and elem.text:
+            anns[(elem.get("type") or "").strip().lower()] = elem.text.strip()
+        elif want_strokes and tag == "trace" and elem.text:
+            pts = []
+            for tok in elem.text.split(","):
+                coords = tok.strip().split()
+                if len(coords) >= 2:
+                    try:
+                        pts.append((float(coords[0]), float(coords[1])))
+                    except ValueError:
+                        continue
+            if pts:
+                strokes.append(np.array(pts, dtype=np.float32))
+
+    # Pick highest-priority label: normalizedLabel -> truth -> label
+    label = next((anns[k] for k in ("normalizedlabel", "truth", "label") if anns.get(k)), None)
+    return strokes, label
 
 
-# --- 4. Atomic dataset pullers and loader ---
+# Renders 2D pen strokes into an antialiased float32 grayscale image (1.0 = ink, 0.0 = bg)
+# Params: strokes is list of (N, 2) arrays; if fit_max_side=True scales longest side to target_h
+# Returns: 2D float32 array in [0, 1], or None if strokes is empty
+def _render_strokes(strokes, target_h=96, max_w=520, margin=10, thickness=3, fit_max_side=False):
+    if not strokes:
+        return None
+
+    # Compute global bounding box across all strokes
+    all_pts = np.vstack(strokes)
+    xmin, ymin = float(all_pts[:, 0].min()), float(all_pts[:, 1].min())
+    xmax, ymax = float(all_pts[:, 0].max()), float(all_pts[:, 1].max())
+    w_raw = max(xmax - xmin, 1e-3)
+    h_raw = max(ymax - ymin, 1e-3)
+
+    # Scale either by longest side (for isolated symbols) or by height with a max width clamp
+    if fit_max_side:
+        scale = float(target_h) / max(w_raw, h_raw)
+    else:
+        scale = float(target_h) / h_raw
+        if w_raw * scale > max_w - 2 * margin:
+            scale = (max_w - 2 * margin) / w_raw
+
+    # Allocate blank canvas and draw every stroke
+    w_out = max(4, int(np.ceil(w_raw * scale)) + 2 * margin)
+    h_out = max(4, int(np.ceil(h_raw * scale)) + 2 * margin)
+    canvas = np.zeros((h_out, w_out), dtype=np.uint8)
+
+    for st in strokes:
+        pts = np.empty_like(st)
+        pts[:, 0] = (st[:, 0] - xmin) * scale + margin
+        pts[:, 1] = (st[:, 1] - ymin) * scale + margin
+        ipts = np.round(pts).astype(np.int32)
+        if len(ipts) == 1:
+            cv2.circle(canvas, tuple(ipts[0]), max(1, thickness // 2), 255, -1, cv2.LINE_AA)
+        else:
+            cv2.polylines(canvas, [ipts], False, 255, thickness=thickness, lineType=cv2.LINE_AA)
+    return canvas.astype(np.float32) / 255.0
+
+
+# --- 4. Strict LaTeX validator and root structure classifier ---
+
+# Cleans and strictly tokenizes a LaTeX string to our 26 atoms + 5 allowed structures
+# Params: latex is a raw LaTeX string
+# Returns: (cleaned_str, token_list) if valid and brace-balanced, else (None, None)
+def _tokenize_latex(latex):
+    if not latex:
+        return None, None
+    s = latex.strip()
+    # Strip optional outer $$ ... $$ or $ ... $ math-mode wrappers
+    if s.startswith("$$") and s.endswith("$$"):
+        s = s[2:-2].strip()
+    elif s.startswith("$") and s.endswith("$"):
+        s = s[1:-1].strip()
+    # Remove cosmetic LaTeX spacing/sizing commands
+    for drop in ("\\left", "\\right", "\\,", "\\;", "\\:", "\\!", "\\ "):
+        s = s.replace(drop, "")
+    if not s:
+        return None, None
+
+    # Lex into allowed commands, atomic characters, and structure operators
+    tokens, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c.isspace():
+            i += 1
+        elif c == "\\":
+            j = i + 1
+            while j < n and s[j].isalpha():
+                j += 1
+            cmd = s[i:j]
+            if cmd not in ALLOWED_CMDS:
+                return None, None
+            tokens.append(cmd)
+            i = j
+        elif c in ALLOWED_ATOM_CHARS or c in "{}^_":
+            tokens.append(c)
+            i += 1
+        else:
+            return None, None
+
+    # Verify curly braces are balanced
+    depth = 0
+    for t in tokens:
+        depth += 1 if t == "{" else (-1 if t == "}" else 0)
+        if depth < 0:
+            return None, None
+    return (s, tokens) if depth == 0 else (None, None)
+
+
+
+# --- 5. Atomic dataset pullers, augmentation, and loader ---
 
 # Loads MNIST digits (0-9) and EMNIST ByClass (digits + a,b,c,e,n,x,y,z) via torchvision
 # Params: tr_cap/te_cap are per-class caps, rng is numpy Generator
@@ -257,19 +402,118 @@ def _pull_hasyv2(tr_cap, te_cap, rng):
     return tr_out, te_out
 
 
+# Extracts per-symbol <traceGroup> glyphs from CROHME+ gen_* splits (file-disjoint 80/20 split)
+# Params: tr_cap/te_cap are per-class caps, rng is numpy Generator
+# Returns: (train_by_cls, test_by_cls) dicts mapping sym -> [(img, "crohme")]
+def _pull_crohme_atomic(tr_cap, te_cap, rng):
+    _ensure_filtered_equations()
+    crohme_root = FILTERED_DIR / "crohme"
 
-# Merges per-source buckets round-robin up to cap per class
-# Params: buckets is list of source dicts, cap is target count per class, rng is Generator
+    # Use ONLY gen_* training folders so val/ and test/ equations never leak into atomic splits
+    files = []
+    for sub in sorted(crohme_root.iterdir()):
+        if sub.is_dir() and sub.name.startswith("gen_"):
+            files.extend(sorted(sub.glob("*.inkml")))
+
+    # Deterministic 80/20 file-disjoint split
+    file_rng = np.random.default_rng(42)
+    file_rng.shuffle(files)
+    n_test = max(1, int(round(len(files) * 0.20)))
+    splits = [("test", files[:n_test], te_cap), ("train", files[n_test:], tr_cap)]
+
+    expected = set("0123456789abcenxyz+-=()")
+    tr_out, te_out = defaultdict(list), defaultdict(list)
+
+    for split_name, split_files, cap in splits:
+        bucket = tr_out if split_name == "train" else te_out
+        shuffled = list(split_files)
+        rng.shuffle(shuffled)
+
+        for p in shuffled:
+            # Stop scanning early once all 23 CROHME-covered classes hit cap
+            if all(len(bucket[s]) >= cap for s in expected):
+                break
+            try:
+                root = ET.parse(str(p)).getroot()
+            except Exception:
+                continue
+
+            # Index strokes by trace id attribute
+            traces = {}
+            for el in root.iter():
+                if el.tag.endswith("trace") and el.text and el.get("id") is not None:
+                    pts = [tuple(map(float, tok.split()[:2])) for tok in el.text.split(",") if len(tok.split()) >= 2]
+                    if pts:
+                        traces[el.get("id")] = np.array(pts, dtype=np.float32)
+
+            # Render each leaf <traceGroup> whose truth label is in our atomic vocabulary
+            for tg in root.iter():
+                if not tg.tag.endswith("traceGroup"):
+                    continue
+                refs = [ch.get("traceDataRef") for ch in tg if ch.tag.endswith("traceView") and ch.get("traceDataRef")]
+                if not refs:
+                    continue
+                lbl = next((ch.text.strip() for ch in tg if ch.tag.endswith("annotation") and ch.get("type") == "truth" and ch.text), None)
+                if lbl not in SYMBOL_MAP:
+                    continue
+                sym = SYMBOL_MAP[lbl]
+                if len(bucket[sym]) >= cap:
+                    continue
+
+                sym_strokes = [traces[r] for r in refs if r in traces]
+                if not sym_strokes:
+                    continue
+                # Skip ultra-wide fraction bars mislabeled as '-'
+                if sym == "-":
+                    pts = np.vstack(sym_strokes)
+                    if len(sym_strokes) != 1 or (pts[:, 0].max() - pts[:, 0].min()) / max(1e-3, pts[:, 1].max() - pts[:, 1].min()) > 16.0:
+                        continue
+
+                img = _render_strokes(sym_strokes, target_h=44, margin=4, thickness=2, fit_max_side=True)
+                if img is not None:
+                    bucket[sym].append((img, "crohme"))
+
+    return tr_out, te_out
+
+
+# Applies gentle handwriting jitter (rotation, shear, scale, shift) to one training symbol
+# Params: ink is 2D float32 [0,1], sym is canonical label, rng is numpy Generator
+# Returns: augmented 2D float32 [0, 1] image
+def _augment_glyph(ink, sym, rng):
+    h, w = ink.shape[:2]
+    cx, cy = w * 0.5, h * 0.5
+
+    # Keep dots (\cdot) and flat bars ('-', '=') gentler so their shapes stay valid
+    if sym == "\\cdot":
+        angle, shear, scale = 0.0, 0.0, float(rng.uniform(0.85, 1.15))
+    elif sym in {"-", "="}:
+        angle, shear, scale = float(rng.uniform(-4, 4)), float(rng.uniform(-0.05, 0.05)), float(rng.uniform(0.88, 1.12))
+    else:
+        angle, shear, scale = float(rng.uniform(-11, 11)), float(rng.uniform(-0.12, 0.12)), float(rng.uniform(0.88, 1.12))
+
+    # Build combined 2x3 affine matrix and warp onto black background
+    M = cv2.getRotationMatrix2D((cx, cy), angle, scale)
+    M[0, 1] += shear
+    M[0, 2] += float(rng.uniform(-0.06 * w, 0.06 * w)) - shear * cy
+    M[1, 2] += float(rng.uniform(-0.06 * h, 0.06 * h))
+    warped = cv2.warpAffine(ink.astype(np.float32), M, (w, h), flags=cv2.INTER_LINEAR, borderValue=0.0)
+    return np.clip(warped, 0.0, 1.0)
+
+
+# Merges per-source buckets round-robin up to cap per class, optionally topping up train via augmentation
+# Params: buckets is list of source dicts, cap is target count per class, rng is Generator, augment tops up short classes
 # Returns: flat list of (ink_img, sym, source_name) tuples
-def _merge_buckets(buckets, cap, rng):
+def _merge_and_fill(buckets, cap, rng, augment=False):
     items = []
     for sym in ATOMIC_CLASSES:
+        # Shuffle each non-empty source pool for this symbol
         pools = [list(b[sym]) for b in buckets if b.get(sym)]
         if not pools:
             continue
         for pool in pools:
             rng.shuffle(pool)
 
+        # Draw round-robin across sources with automatic backfill until cap is reached
         picked, cursors = [], [0] * len(pools)
         while len(picked) < cap:
             progressed = False
@@ -281,27 +525,69 @@ def _merge_buckets(buckets, cap, rng):
             if not progressed:
                 break
 
+        # Top up underrepresented training classes using gentle jitter (tagged "<src>_aug")
+        if augment and len(picked) < cap:
+            real_count = len(picked)
+            for _ in range(cap - real_count):
+                base_img, base_src = picked[int(rng.integers(0, real_count))]
+                picked.append((_augment_glyph(base_img, sym, rng), f"{base_src}_aug"))
+
         for img, src in picked:
             items.append((img, sym, src))
     return items
 
 
 # Downloads, normalizes, stroke-harmonizes, and loads the 26-class atomic symbol dataset
-# Params: images_per_class is training images per class (test split uses images_per_class // 4)
+# Params: images_per_class is training images per class (test split uses images_per_class // 4, real-only)
 # Returns: dict with X_train/X_test (N,32,32), y, raw_wh, src, classes, and counts
 def load_atomic_dataset(images_per_class=800):
     test_per_class = max(1, images_per_class // 4)
     rng = np.random.default_rng(42)
 
+    # Reuse cached .npz if it already has enough training samples for every class
+    if ATOMIC_NPZ.exists():
+        z = np.load(ATOMIC_NPZ, allow_pickle=False)
+        cached_tr_counts = Counter(z["y_train"].tolist())
+        cached_te_counts = Counter(z["y_test"].tolist())
+        if len(cached_tr_counts) == len(ATOMIC_CLASSES) and min(cached_tr_counts.values()) >= images_per_class and max(cached_te_counts.values()) >= test_per_class:
+            # Subsample deterministically, preferring real images before _aug images
+            def _sub(X, y, wh, src, cap):
+                keep = []
+                for c in range(len(ATOMIC_CLASSES)):
+                    idxs = np.where(y == c)[0]
+                    real = [int(i) for i in idxs if not str(src[i]).endswith("_aug")]
+                    aug = [int(i) for i in idxs if str(src[i]).endswith("_aug")]
+                    rng.shuffle(real); rng.shuffle(aug)
+                    keep.extend((real + aug)[:cap])
+                rng.shuffle(keep)
+                arr = np.array(keep, dtype=np.int64)
+                return X[arr], y[arr], wh[arr], src[arr]
+
+            X_tr, y_tr, wh_tr, src_tr = _sub(z["X_train"], z["y_train"], z["raw_wh_train"], z["src_train"], images_per_class)
+            X_te, y_te, wh_te, src_te = _sub(z["X_test"], z["y_test"], z["raw_wh_test"], z["src_test"], test_per_class)
+            return {
+                "X_train": X_tr, "y_train": y_tr, "raw_wh_train": wh_tr, "src_train": src_tr,
+                "X_test": X_te, "y_test": y_te, "raw_wh_test": wh_te, "src_test": src_te,
+                "classes": list(ATOMIC_CLASSES),
+                "counts": {
+                    "train": {ATOMIC_CLASSES[k]: int(v) for k, v in sorted(Counter(y_tr.tolist()).items())},
+                    "test": {ATOMIC_CLASSES[k]: int(v) for k, v in sorted(Counter(y_te.tolist()).items())},
+                },
+            }
+
+    # Pull raw samples from MNIST, EMNIST ByClass, HASYv2, and CROHME+
     print(f"Building atomic dataset (train={images_per_class}/class, test={test_per_class}/class) ...", flush=True)
     tr_buckets, te_buckets = _pull_mnist_and_emnist(images_per_class, test_per_class, rng)
     tr_h, te_h = _pull_hasyv2(images_per_class, test_per_class, rng)
-    tr_buckets.append(tr_h)
-    te_buckets.append(te_h)
+    tr_c, te_c = _pull_crohme_atomic(images_per_class, test_per_class, rng)
+    tr_buckets.extend([tr_h, tr_c])
+    te_buckets.extend([te_h, te_c])
 
-    raw_train = _merge_buckets(tr_buckets, images_per_class, rng)
-    raw_test = _merge_buckets(te_buckets, test_per_class, rng)
+    # Balance across sources and augment ONLY underrepresented training classes
+    raw_train = _merge_and_fill(tr_buckets, images_per_class, rng, augment=True)
+    raw_test = _merge_and_fill(te_buckets, test_per_class, rng, augment=False)
 
+    # Normalize and stroke-harmonize every image into 32x32 float32 arrays
     splits = {}
     for name, raw_items in [("train", raw_train), ("test", raw_test)]:
         rng.shuffle(raw_items)
@@ -325,6 +611,15 @@ def load_atomic_dataset(images_per_class=800):
     X_tr, y_tr, wh_tr, src_tr = splits["train"]
     X_te, y_te, wh_te, src_te = splits["test"]
 
+    # Cache compact .npz for instant future loads
+    ATOMIC_NPZ.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        ATOMIC_NPZ,
+        X_train=X_tr, y_train=y_tr, raw_wh_train=wh_tr, src_train=src_tr,
+        X_test=X_te, y_test=y_te, raw_wh_test=wh_te, src_test=src_te,
+        classes=np.array(ATOMIC_CLASSES),
+    )
+
     return {
         "X_train": X_tr, "y_train": y_tr, "raw_wh_train": wh_tr, "src_train": src_tr,
         "X_test": X_te, "y_test": y_te, "raw_wh_test": wh_te, "src_test": src_te,
@@ -334,3 +629,71 @@ def load_atomic_dataset(images_per_class=800):
             "test": {ATOMIC_CLASSES[k]: int(v) for k, v in sorted(Counter(y_te.tolist()).items())},
         },
     }
+
+
+# --- 6. Equation filtering and structural dataset loader ---
+
+# Stream-filters MathWriting and CROHME+ if manifests don't exist yet, then loads all rows
+# Params: none
+# Returns: list of manifest dicts with absolute InkML paths
+def _ensure_filtered_equations():
+    FILTERED_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Filter MathWriting 2024 if not already cached on disk
+    mw_manifest = FILTERED_DIR / "mathwriting" / "manifest.jsonl"
+    if not mw_manifest.exists():
+        tgz = _ensure_archive("mathwriting")
+        rows = []
+        with tarfile.open(tgz, "r|gz") as tf:
+            for m in tf:
+                parts = m.name.split("/")
+                if len(parts) < 3 or not m.isfile() or not m.name.endswith(".inkml") or parts[1] not in {"train", "valid", "test", "synthetic"}:
+                    continue
+                raw = tf.extractfile(m).read()
+                _, label = _parse_inkml(raw, want_strokes=False)
+                clean, toks = _tokenize_latex(label)
+                if not clean or len(clean) > 80 or sum(t not in {"{", "}", "^", "_", "\\frac", "\\sqrt"} for t in toks) < 2:
+                    continue
+                out_dir = FILTERED_DIR / "mathwriting" / parts[1]
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fname = os.path.basename(m.name)
+                (out_dir / fname).write_bytes(raw)
+                rows.append({"source": "mathwriting", "split": parts[1], "path": f"mathwriting/{parts[1]}/{fname}", "latex": clean})
+        mw_manifest.parent.mkdir(parents=True, exist_ok=True)
+        mw_manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Filter CROHME+ if not already cached on disk
+    cr_manifest = FILTERED_DIR / "crohme" / "manifest.jsonl"
+    if not cr_manifest.exists():
+        czip = _ensure_archive("crohme")
+        rows, seen = [], set()
+        with zipfile.ZipFile(czip) as zf:
+            for name in zf.namelist():
+                if not name.endswith(".inkml") or name.startswith("__MACOSX"):
+                    continue
+                raw = zf.read(name)
+                _, label = _parse_inkml(raw, want_strokes=False)
+                clean, toks = _tokenize_latex(label)
+                if not clean or len(clean) > 80 or sum(t not in {"{", "}", "^", "_", "\\frac", "\\sqrt"} for t in toks) < 2:
+                    continue
+                parts = [p for p in name.split("/") if p]
+                split = parts[1] if len(parts) >= 3 else "train"
+                fname = parts[-1] if (split, parts[-1]) not in seen else f"{parts[-2]}_{parts[-1]}"
+                seen.add((split, fname))
+                out_dir = FILTERED_DIR / "crohme" / split
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / fname).write_bytes(raw)
+                rows.append({"source": "crohme", "split": split, "path": f"crohme/{split}/{fname}", "latex": clean})
+        cr_manifest.parent.mkdir(parents=True, exist_ok=True)
+        cr_manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Load all rows from both manifests with resolved file paths
+    all_rows = []
+    for mp in (mw_manifest, cr_manifest):
+        for line in mp.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                row["abs_path"] = str((FILTERED_DIR / row["path"]).resolve())
+                all_rows.append(row)
+    return all_rows
+
