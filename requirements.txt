@@ -1,10 +1,13 @@
-# Python 3.12 requirements for dataset loading and atomic preprocessing
+# Python 3.12 requirements for dataset loading and ML pipelines
 # Install with: python3.12 -m pip install -r requirements.txt
 
-# Numerics / image processing (load_dataset_simple.py)
+# Numerics / image processing (svm_model.py, prop_model.py, load_dataset_simple.py)
 numpy>=1.26.4,<3.0.0
 opencv-python>=4.9.0,<6.0.0
 scikit-image>=0.22.0,<1.0.0
+
+# K-Means, Logistic Regression, PCA, and SVM models
+scikit-learn>=1.4.0,<2.0.0
 
 # MNIST / EMNIST download for training (load_dataset_simple.load_atomic_dataset)
 torch>=2.2.0,<3.0.0
