@@ -1,5 +1,6 @@
-# Streamlined handwritten math dataset loader for atomic symbols:
+# Streamlined handwritten math dataset loader with only two public functions:
 #   - load_atomic_dataset(images_per_class)
+#   - load_struct_dataset(images_per_class)
 #
 # Automatically downloads, filters, normalizes, and caches MNIST, EMNIST ByClass,
 # HASYv2, CROHME+, and MathWriting 2024 using fixed defaults.
@@ -27,6 +28,10 @@ ATOMIC_CLASSES = [
     "+", "-", "\\ast", "\\cdot", "\\div", "=", "(", ")",
 ]
 ATOMIC_TO_IDX = {sym: i for i, sym in enumerate(ATOMIC_CLASSES)}
+
+# 6 top-level layout classes for structural classification
+STRUCT_CLASSES = ["ATOMIC", "SEQUENCE", "FRACTION", "EXPONENT", "SUBSCRIPT", "SQRT"]
+STRUCT_TO_IDX = {name: i for i, name in enumerate(STRUCT_CLASSES)}
 
 # Allowed symbols when filtering full LaTeX equations
 ALLOWED_ATOM_CHARS = set("0123456789abcenxyz+-*=()")
@@ -306,6 +311,100 @@ def _tokenize_latex(latex):
             return None, None
     return (s, tokens) if depth == 0 else (None, None)
 
+
+# Advances past one LaTeX argument ({...}, \frac, \sqrt, or a single token)
+# Params: tokens is the token list, pos is the starting index
+# Returns: index immediately after the consumed argument, or None if invalid
+def _consume_group(tokens, pos):
+    n = len(tokens)
+    if pos >= n:
+        return None
+    if tokens[pos] == "{":
+        depth = 0
+        for i in range(pos, n):
+            depth += 1 if tokens[i] == "{" else (-1 if tokens[i] == "}" else 0)
+            if depth == 0:
+                return i + 1
+        return None
+    if tokens[pos] == "\\frac":
+        p1 = _consume_group(tokens, pos + 1)
+        return _consume_group(tokens, p1) if p1 is not None else None
+    if tokens[pos] == "\\sqrt":
+        return _consume_group(tokens, pos + 1)
+    return None if tokens[pos] in {"}", "^", "_"} else pos + 1
+
+
+# Classifies the top-level layout structure of a LaTeX expression
+# Params: latex is a LaTeX string
+# Returns: ATOMIC, SEQUENCE, FRACTION, EXPONENT, SUBSCRIPT, SQRT, MIXED_SCRIPT, or None
+def _classify_structure(latex):
+    _, tokens = _tokenize_latex(latex)
+    if not tokens:
+        return None
+
+    # Unwrap redundant outermost { ... } braces that enclose the entire expression
+    while len(tokens) >= 2 and tokens[0] == "{" and _consume_group(tokens, 0) == len(tokens):
+        tokens = tokens[1:-1]
+    if not tokens:
+        return None
+
+    # Parse top-level terms left-to-right, attaching any trailing ^ or _ scripts to their base
+    items, pos, n = [], 0, len(tokens)
+    while pos < n:
+        tok = tokens[pos]
+        if tok == "\\frac":
+            p1 = _consume_group(tokens, pos + 1)
+            nxt = _consume_group(tokens, p1) if p1 is not None else None
+            kind = "FRACTION"
+        elif tok == "\\sqrt":
+            nxt = _consume_group(tokens, pos + 1)
+            kind = "SQRT"
+        elif tok == "{":
+            nxt = _consume_group(tokens, pos)
+            kind = "GROUP"
+        elif tok == "(":
+            # Treat (...) as one grouped base if directly followed by ^ or _ (e.g. (x+1)^{2})
+            depth, p_end = 0, None
+            for i in range(pos, n):
+                depth += 1 if tokens[i] == "(" else (-1 if tokens[i] == ")" else 0)
+                if depth == 0:
+                    p_end = i + 1
+                    break
+            if p_end is not None and p_end < n and tokens[p_end] in {"^", "_"}:
+                kind, nxt = "GROUP", p_end
+            else:
+                kind, nxt = "ATOMIC", pos + 1
+        elif tok in {"^", "_", "}"}:
+            return None
+        else:
+            kind, nxt = "ATOMIC", pos + 1
+
+        if nxt is None:
+            return None
+
+        # Attach any trailing superscripts / subscripts to this base item
+        has_sup, has_sub = False, False
+        while nxt < n and tokens[nxt] in {"^", "_"}:
+            op = tokens[nxt]
+            nxt = _consume_group(tokens, nxt + 1)
+            if nxt is None:
+                return None
+            has_sup = has_sup or (op == "^")
+            has_sub = has_sub or (op == "_")
+
+        if has_sup and has_sub:
+            kind = "MIXED_SCRIPT"
+        elif has_sup:
+            kind = "EXPONENT"
+        elif has_sub:
+            kind = "SUBSCRIPT"
+
+        items.append(kind)
+        pos = nxt
+
+    if not items:
+        return None
+    return "SEQUENCE" if (len(items) > 1 or items[0] == "GROUP") else items[0]
 
 
 # --- 5. Atomic dataset pullers, augmentation, and loader ---
@@ -697,3 +796,110 @@ def _ensure_filtered_equations():
                 all_rows.append(row)
     return all_rows
 
+
+# Loads the 6-class structural layout dataset (ATOMIC, SEQUENCE, FRACTION, EXPONENT, SUBSCRIPT, SQRT)
+# Params: images_per_class is training images per structural class (test uses images_per_class // 4)
+# Returns: dict with X_train/X_test (list of 2D float32 arrays), y, meta, classes, and counts
+def load_struct_dataset(images_per_class=400):
+    test_per_class = max(1, images_per_class // 4)
+    rng = np.random.default_rng(42)
+    rows = _ensure_filtered_equations()
+
+    # Bucket equations by top-level structure into eval, real-train, and synthetic-train pools
+    eq_structs = ["SEQUENCE", "FRACTION", "EXPONENT", "SUBSCRIPT", "SQRT"]
+    ev_pool, real_pool, syn_pool = defaultdict(list), defaultdict(list), defaultdict(list)
+
+    for r in rows:
+        st = _classify_structure(r["latex"])
+        if st not in eq_structs:
+            continue
+        sp = r["split"].lower()
+        if sp in {"valid", "val", "test"}:
+            ev_pool[st].append(r)
+        elif sp == "synthetic" or sp.startswith("gen_") or "syntactic" in sp:
+            syn_pool[st].append(r)
+        else:
+            real_pool[st].append(r)
+
+    X_tr, y_tr, m_tr = [], [], []
+    X_te, y_te, m_te = [], [], []
+
+    # Sample strictly disjoint test & train sets for each of the 5 equation structures
+    for st in eq_structs:
+        cls_idx = STRUCT_TO_IDX[st]
+        ev, tr_real, tr_syn = list(ev_pool[st]), list(real_pool[st]), list(syn_pool[st])
+        rng.shuffle(ev); rng.shuffle(tr_real); rng.shuffle(tr_syn)
+
+        # Build test set first (official eval splits, then disjoint holdout if needed)
+        chosen_te = ev[:test_per_class]
+        need = test_per_class - len(chosen_te)
+        if need > 0 and tr_real:
+            take = min(need, max(1, len(tr_real) // 4) if len(tr_real) < test_per_class * 2 else need)
+            chosen_te.extend(tr_real[:take])
+            tr_real = tr_real[take:]
+            need = test_per_class - len(chosen_te)
+        if need > 0 and tr_syn:
+            take = min(need, max(1, len(tr_syn) // 5))
+            chosen_te.extend(tr_syn[:take])
+            tr_syn = tr_syn[take:]
+
+        # Build train set prioritizing real human examples before synthetic
+        chosen_tr = tr_real[:images_per_class]
+        if len(chosen_tr) < images_per_class:
+            chosen_tr.extend(tr_syn[: images_per_class - len(chosen_tr)])
+
+        # Rasterize chosen InkML files into antialiased float32 canvases
+        for chosen, dst_X, dst_y, dst_m in [(chosen_tr, X_tr, y_tr, m_tr), (chosen_te, X_te, y_te, m_te)]:
+            for r in chosen:
+                strokes, _ = _parse_inkml(r["abs_path"], want_strokes=True)
+                img = _render_strokes(strokes, target_h=96, max_w=520, margin=10, thickness=3)
+                if img is not None:
+                    dst_X.append(img)
+                    dst_y.append(cls_idx)
+                    dst_m.append({"source": r["source"], "split": r["split"], "latex": r["latex"], "structure": st, "path": r["path"]})
+
+    # Add balanced single-symbol crops across all 26 atomic classes for the ATOMIC class
+    per_atom = max(10, int(np.ceil(images_per_class / len(ATOMIC_CLASSES))) + 5)
+    atomic = load_atomic_dataset(per_atom)
+    atom_idx = STRUCT_TO_IDX["ATOMIC"]
+
+    for X_src, y_src, s_src, target_n, dst_X, dst_y, dst_m, sp_lbl in [
+        (atomic["X_train"], atomic["y_train"], atomic["src_train"], images_per_class, X_tr, y_tr, m_tr, "train"),
+        (atomic["X_test"], atomic["y_test"], atomic["src_test"], test_per_class, X_te, y_te, m_te, "test"),
+    ]:
+        # Pick round-robin across all 26 atomic symbols so multi-blob '=' and '\div' are included
+        by_c = [np.where(y_src == c)[0].tolist() for c in range(len(ATOMIC_CLASSES))]
+        for lst in by_c:
+            rng.shuffle(lst)
+        picked, cur = [], [0] * len(ATOMIC_CLASSES)
+        while len(picked) < target_n:
+            progressed = False
+            for c, lst in enumerate(by_c):
+                if cur[c] < len(lst) and len(picked) < target_n:
+                    picked.append(lst[cur[c]])
+                    cur[c] += 1
+                    progressed = True
+            if not progressed:
+                break
+        for idx in picked:
+            dst_X.append(X_src[idx].astype(np.float32))
+            dst_y.append(atom_idx)
+            dst_m.append({"source": str(s_src[idx]), "split": sp_lbl, "latex": ATOMIC_CLASSES[int(y_src[idx])], "structure": "ATOMIC", "path": ""})
+
+    # Shuffle train and test splits deterministically
+    def _shuffle(Xs, ys, ms):
+        order = rng.permutation(len(ys)).tolist()
+        return [Xs[i] for i in order], np.array([ys[i] for i in order], dtype=np.int64), [ms[i] for i in order]
+
+    X_tr, y_tr, m_tr = _shuffle(X_tr, y_tr, m_tr)
+    X_te, y_te, m_te = _shuffle(X_te, y_te, m_te)
+
+    return {
+        "X_train": X_tr, "y_train": y_tr, "meta_train": m_tr,
+        "X_test": X_te, "y_test": y_te, "meta_test": m_te,
+        "classes": list(STRUCT_CLASSES),
+        "counts": {
+            "train": {STRUCT_CLASSES[k]: int(v) for k, v in sorted(Counter(y_tr.tolist()).items())},
+            "test": {STRUCT_CLASSES[k]: int(v) for k, v in sorted(Counter(y_te.tolist()).items())},
+        },
+    }
