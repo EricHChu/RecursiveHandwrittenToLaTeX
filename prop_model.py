@@ -1,5 +1,5 @@
-# Project Proposal Pipeline - Milestone 1: Atomic K-Means Quantization + Logistic Regression
-# Trains, cross-validates, saves, loads, tests, and predicts 26 atomic math symbols.
+# Project Proposal Pipeline - Milestone 2: Atomic + Structural K-Means & Logistic Regression
+# Trains and validates both 26-class atomic and 6-class structural layout classifiers.
 
 import argparse
 import pickle
@@ -15,8 +15,10 @@ from sklearn.preprocessing import StandardScaler
 
 from load_dataset_simple import (
     ATOMIC_CLASSES,
+    STRUCT_CLASSES,
     _normalize_glyph,
     load_atomic_dataset,
+    load_struct_dataset,
 )
 
 
@@ -222,6 +224,159 @@ def extract_atomic_features(sq, raw_wh, centroids):
     return np.concatenate([kmeans_feats, pix16.astype(np.float32), proj_x.astype(np.float32), proj_y.astype(np.float32), aspect_feats])
 
 
+# Finds contiguous non-empty ink intervals along a 1D projection array
+# Params: proj is a 1D numpy array of ink densities
+# Returns: list of (start_idx, end_idx) tuples
+def find_ink_runs(proj):
+    # Walk across the projection and record where ink starts and stops
+    runs = []
+    in_run = False
+    start = 0
+    for i in range(len(proj)):
+        if proj[i] > 0.0 and not in_run:
+            start = i
+            in_run = True
+        elif proj[i] <= 0.0 and in_run:
+            runs.append((start, i))
+            in_run = False
+    if in_run:
+        runs.append((start, len(proj)))
+    return runs
+
+
+# Finds connected ink blobs using OpenCV connectedComponentsWithStats
+# Params: img is a 2D float32 image, thresh is ink cutoff, min_area is minimum pixel area
+# Returns: (binary_mask, label_map, list_of_component_dicts)
+def get_components(img, thresh=0.20, min_area=4):
+    # Threshold ink and label 8-connected components with OpenCV
+    binary = (img > thresh).astype(np.uint8)
+    n_labels, label_map, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+
+    # Store bounding box, center, and area for each component above min_area
+    comps = []
+    for lbl_id in range(1, n_labels):
+        area = int(stats[lbl_id, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        x0 = int(stats[lbl_id, cv2.CC_STAT_LEFT])
+        y0 = int(stats[lbl_id, cv2.CC_STAT_TOP])
+        w = max(1, int(stats[lbl_id, cv2.CC_STAT_WIDTH]))
+        h = max(1, int(stats[lbl_id, cv2.CC_STAT_HEIGHT]))
+        comps.append({
+            "label": lbl_id, "x0": x0, "y0": y0, "x1": x0 + w, "y1": y0 + h,
+            "w": w, "h": h, "cx": float(centroids[lbl_id, 0]), "cy": float(centroids[lbl_id, 1]), "area": area,
+        })
+    return binary, label_map, comps
+
+
+# Extracts OpenCV projection, bar, radical, and script layout cues for structural classification
+# Params: cr is a tightly cropped 2D float32 equation region
+# Returns: 1D float32 numpy array of layout features
+def extract_opencv_layout_features(cr):
+    h, w = max(1, cr.shape[0]), max(1, cr.shape[1])
+    binary, label_map, comps = get_components(cr, thresh=0.22, min_area=4)
+    total_ink = float(binary.sum()) + 1e-6
+
+    # Compute 16-bin X/Y ink projections and count whitespace-separated runs
+    x_proj = binary.mean(axis=0).astype(np.float32)
+    y_proj = binary.mean(axis=1).astype(np.float32)
+    proj_x16 = cv2.resize(x_proj[None, :], (16, 1), interpolation=cv2.INTER_AREA).ravel()
+    proj_y16 = cv2.resize(y_proj[:, None], (1, 16), interpolation=cv2.INTER_AREA).ravel()
+    x_runs = find_ink_runs(x_proj)
+    y_runs = find_ink_runs(y_proj)
+
+    # Detect horizontal fraction bars using OpenCV morphological opening
+    best_bar = [0.0, 0.5, 0.0, 0.0, 0.0]
+    best_score = -1.0
+    for frac_len in (0.32, 0.52):
+        klen = min(max(5, int(round(w * frac_len))), max(3, w - 2))
+        if klen < 3:
+            continue
+        opened = cv2.morphologyEx(binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (klen, 1)))
+        n_open, _, o_stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+        for i in range(1, n_open):
+            x0, y0 = int(o_stats[i, cv2.CC_STAT_LEFT]), int(o_stats[i, cv2.CC_STAT_TOP])
+            bw, bh = int(o_stats[i, cv2.CC_STAT_WIDTH]), max(1, int(o_stats[i, cv2.CC_STAT_HEIGHT]))
+            w_ratio, aspect = bw / w, bw / bh
+            if w_ratio < 0.28 or aspect < 2.8:
+                continue
+            sx0, sx1 = max(0, x0 - 2), min(w, x0 + bw + 2)
+            ink_above = float(binary[:max(0, y0 - 1), sx0:sx1].sum()) / total_ink
+            ink_below = float(binary[min(h, y0 + bh + 1):, sx0:sx1].sum()) / total_ink
+            score = w_ratio + 2.0 * min(ink_above, ink_below)
+            if score > best_score:
+                best_score = score
+                best_bar = [w_ratio, (y0 + 0.5 * bh) / h, ink_above, ink_below, min(aspect, 40.0) / 40.0]
+    both_sides = 1.0 if (best_bar[2] > 0.04 and best_bar[3] > 0.04) else 0.0
+
+    # Score whether a large outer blob forms a square-root roof enclosing smaller blobs
+    sqrt_enclosure, sqrt_inside = 0.0, 0.0
+    for c in comps:
+        if len(comps) >= 2 and c["w"] > 0.60 * w and c["h"] > 0.58 * h:
+            top_strip = (label_map == c["label"])[c["y0"]:min(h, c["y0"] + max(3, int(0.30 * c["h"]))), c["x0"]:c["x1"]]
+            top_cov = float(top_strip.any(axis=0).mean()) if top_strip.size > 0 else 0.0
+            inside = 0
+            for q in comps:
+                if q["label"] != c["label"]:
+                    if (c["x0"] + 0.14 * c["w"] <= q["cx"] <= c["x1"] + 0.10 * c["w"]) and (c["y0"] + 0.10 * c["h"] <= q["cy"] <= c["y1"] + 0.15 * c["h"]):
+                        inside += 1
+            if inside > 0:
+                sqrt_enclosure = max(sqrt_enclosure, top_cov)
+                sqrt_inside = max(sqrt_inside, min(inside, 6) / 6.0)
+
+    # Measure vertical shift and size ratio between leftmost run (base) and right runs (script/tail)
+    shift_cy, height_ratio, right_bot_vs_mid, right_top_vs_mid, right_above_top, right_below_bot = 0.0, 1.0, 0.0, 0.0, 0.0, 0.0
+    if len(x_runs) >= 2:
+        lys = np.where(binary[:, x_runs[0][0]:x_runs[0][1]] > 0)[0]
+        rys = np.where(binary[:, x_runs[1][0]:x_runs[-1][1]] > 0)[0]
+        if len(lys) > 0 and len(rys) > 0:
+            ly0, ly1, ry0, ry1 = float(lys.min()), float(lys.max()), float(rys.min()), float(rys.max())
+            lh, rh = max(1.0, ly1 - ly0), max(1.0, ry1 - ry0)
+            lcy, rcy = 0.5 * (ly0 + ly1), 0.5 * (ry0 + ry1)
+            shift_cy = (rcy - lcy) / float(h)
+            height_ratio = rh / lh
+            right_bot_vs_mid = (ry1 - lcy) / lh
+            right_top_vs_mid = (ry0 - lcy) / lh
+            right_above_top = (ly0 - ry0) / float(h)
+            right_below_bot = (ry1 - ly1) / float(h)
+
+    # Compute ink share in each of the four image quadrants
+    my, mx = h // 2, w // 2
+    q_ul = float(binary[:my, :mx].sum()) / total_ink
+    q_ur = float(binary[:my, mx:].sum()) / total_ink
+    q_ll = float(binary[my:, :mx].sum()) / total_ink
+    q_lr = float(binary[my:, mx:].sum()) / total_ink
+
+    # Pack all scalar OpenCV layout cues into one vector
+    scalars = np.array([
+        np.log((w + 1e-3) / (h + 1e-3)), w / (w + h),
+        min(len(comps), 12) / 12.0, min(len(x_runs), 10) / 10.0, min(len(y_runs), 6) / 6.0,
+        1.0 if len(x_runs) == 1 else 0.0, 1.0 if len(y_runs) >= 3 else 0.0,
+        best_bar[0], best_bar[1], best_bar[2], best_bar[3], best_bar[4], both_sides,
+        sqrt_enclosure, sqrt_inside, shift_cy, np.clip(height_ratio, 0.0, 3.0) / 3.0,
+        np.clip(right_bot_vs_mid, -2.0, 2.0) / 2.0, np.clip(right_top_vs_mid, -2.0, 2.0) / 2.0,
+        right_above_top, right_below_bot, q_ul, q_ur, q_ll, q_lr, q_ur - q_lr,
+    ], dtype=np.float32)
+    return np.concatenate([proj_x16, proj_y16, scalars])
+
+
+# Extracts K-Means silhouette + pixel + OpenCV layout features for structural Logistic Regression
+# Params: img is a 2D float32 equation region, centroids is structural K-Means codebook
+# Returns: 1D float32 feature vector
+def extract_struct_features(img, centroids):
+    # Crop tightly and blur a 48x48 silhouette so individual characters melt into layout blobs
+    cr = crop_tight(img, threshold=0.12, margin=2)
+    blurred = cv2.GaussianBlur(pad_to_square(cr, size=48, pad_fraction=0.08), (0, 0), sigmaX=1.5, sigmaY=1.5)
+    if float(blurred.max()) > 1e-6:
+        blurred = blurred / float(blurred.max())
+
+    # Combine K-Means quantized silhouette, 16x16 blurred pixels, and OpenCV layout cues
+    kmeans_feats = quantize_with_kmeans(blurred, centroids, patch_size=12, stride=6)
+    pix16 = cv2.resize(blurred, (16, 16), interpolation=cv2.INTER_AREA).ravel()
+    layout_feats = extract_opencv_layout_features(cr)
+    return np.concatenate([kmeans_feats, pix16.astype(np.float32), layout_feats])
+
+
 
 # Predicts the top-k atomic symbols and probabilities using Logistic Regression
 # Params: model is the proposal model dict, img is a 2D float32 leaf crop, k is how many guesses to keep
@@ -249,16 +404,27 @@ def predict_atomic(model, img):
     return top1[0], top1[1]
 
 
+# Predicts the 6-class structural layout probabilities for one equation region
+# Params: model is the proposal model dict, img is a 2D float32 region
+# Returns: (best_struct_name, probabilities_array)
+def predict_struct(model, img):
+    # Extract K-Means silhouette + OpenCV layout features and run structural Logistic Regression
+    feat = extract_struct_features(img, model["struct_centroids"])
+    probs = model["struct_clf"].predict_proba(feat.reshape(1, -1))[0]
+    return model["struct_classes"][int(np.argmax(probs))], probs
 
-# Trains the Atomic K-Means codebook and Logistic Regression classifier with 5-fold CV
-# Params: atomic_per_class is training glyphs per symbol
+
+
+# Trains K-Means quantizers and both Logistic Regression classifiers on load_dataset_simple
+# Params: atomic_per_class is training glyphs per symbol, struct_per_class is training crops per layout
 # Returns: model dictionary ready to save, test, or predict
-def train_model(atomic_per_class=800):
+def train_model(atomic_per_class=800, struct_per_class=400):
     t_start = time.time()
 
-    # Load atomic dataset from load_dataset_simple.py
-    print("Loading atomic dataset from load_dataset_simple.py ...", flush=True)
+    # Load both datasets from load_dataset_simple.py
+    print("Loading datasets from load_dataset_simple.py ...", flush=True)
     atomic_ds = load_atomic_dataset(atomic_per_class)
+    struct_ds = load_struct_dataset(struct_per_class)
 
     # Fit atomic K-Means codebook (K=96) and extract K-Means + pixel features
     print("Fitting Atomic K-Means codebook (K=96) and extracting features ...", flush=True)
@@ -287,12 +453,29 @@ def train_model(atomic_per_class=800):
     atomic_clf = Pipeline([("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.25, max_iter=500, solver="lbfgs"))])
     atomic_clf.fit(X_atom_train, y_atom_train)
     print(f"  Atomic Logistic Regression trained in {time.time() - t0:.1f}s", flush=True)
+
+    # Fit structural K-Means codebook (K=64), extract features, and train Structural Logistic Regression
+    print("Fitting Structural K-Means codebook (K=64) and training Logistic Regression ...", flush=True)
+    t0 = time.time()
+    struct_centroids = fit_kmeans_codebook(struct_ds["X_train"], 48, 12, 6, 64, 1.5, is_atomic=False)
+    X_struct_list = []
+    for img in struct_ds["X_train"]:
+        X_struct_list.append(extract_struct_features(img, struct_centroids))
+    X_struct_train = np.vstack(X_struct_list)
+    y_struct_train = struct_ds["y_train"]
+
+    struct_clf = Pipeline([("scaler", StandardScaler()), ("logreg", LogisticRegression(C=0.2, max_iter=500, solver="lbfgs"))])
+    struct_clf.fit(X_struct_train, y_struct_train)
+    print(f"  Structural Logistic Regression trained in {time.time() - t0:.1f}s", flush=True)
     print(f"Total training time: {time.time() - t_start:.1f}s", flush=True)
 
     return {
         "atomic_clf": atomic_clf,
+        "struct_clf": struct_clf,
         "atomic_centroids": atomic_centroids,
+        "struct_centroids": struct_centroids,
         "atomic_classes": list(ATOMIC_CLASSES),
+        "struct_classes": list(STRUCT_CLASSES),
         "atomic_cv_acc": cv_mean,
     }
 
@@ -317,35 +500,45 @@ def load_model(filepath="proposal_model.pkl"):
 
 
 
-# Evaluates the Atomic Logistic Regression model on the held-out atomic test split
-# Params: model is the proposal model dict, atomic_per_class matches the dataset split
-# Returns: dictionary containing atomic_acc
-def test_model(model, atomic_per_class=800):
+# Evaluates atomic and 6-class structural Logistic Regression on held-out test splits
+# Params: model is the proposal model dict, atomic_per_class/struct_per_class match dataset splits
+# Returns: dictionary containing atomic_acc and struct_acc
+def test_model(model, atomic_per_class=800, struct_per_class=400):
     atomic_ds = load_atomic_dataset(atomic_per_class)
+    struct_ds = load_struct_dataset(struct_per_class)
 
+    # 1. Evaluate Atomic Logistic Regression on held-out real symbols
     X_atom_test = []
     for i in range(len(atomic_ds["X_test"])):
         X_atom_test.append(extract_atomic_features(atomic_ds["X_test"][i], atomic_ds["raw_wh_test"][i], model["atomic_centroids"]))
     atomic_acc = float((model["atomic_clf"].predict(np.vstack(X_atom_test)) == atomic_ds["y_test"]).mean())
 
-    print("\n=== Proposal Atomic Evaluation Results ===")
+    # 2. Evaluate Structural Logistic Regression on held-out 6-class layouts
+    X_struct_test = []
+    for img in struct_ds["X_test"]:
+        X_struct_test.append(extract_struct_features(img, model["struct_centroids"]))
+    struct_acc = float((model["struct_clf"].predict(np.vstack(X_struct_test)) == struct_ds["y_test"]).mean())
+
+    print("\n=== Proposal Atomic + Structural Evaluation Results ===")
     print(f"Atomic Held-Out Acc     : {atomic_acc * 100:.2f}% ({len(atomic_ds['y_test'])} symbols)")
-    return {"atomic_acc": atomic_acc}
+    print(f"Structural Held-Out Acc : {struct_acc * 100:.2f}% ({len(struct_ds['y_test'])} layouts)")
+    return {"atomic_acc": atomic_acc, "struct_acc": struct_acc}
 
 
-# Parses CLI arguments to train, save, load, test, or predict atomic symbols
+# Parses CLI arguments to train, save, load, test, or classify layout structure
 def main():
-    parser = argparse.ArgumentParser(description="Proposal Atomic Math Symbol Classifier")
-    parser.add_argument("--train", action="store_true", help="Train a new atomic proposal model")
+    parser = argparse.ArgumentParser(description="Proposal Atomic + Structural Classifier")
+    parser.add_argument("--train", action="store_true", help="Train atomic and structural models")
     parser.add_argument("--save", type=str, default="proposal_model.pkl", help="Where to save a trained model")
     parser.add_argument("--load", type=str, default="", help="Load an existing model from disk")
-    parser.add_argument("--test", action="store_true", help="Evaluate the model on held-out atomic symbols")
-    parser.add_argument("--predict", type=str, default="", help="Predict atomic symbol for one image file")
+    parser.add_argument("--test", action="store_true", help="Evaluate atomic and structural classifiers")
+    parser.add_argument("--predict", type=str, default="", help="Predict structural layout for one image file")
     parser.add_argument("--atomic-per-class", type=int, default=800, help="Atomic training images per class")
+    parser.add_argument("--struct-per-class", type=int, default=400, help="Structural training images per class")
     args = parser.parse_args()
 
     if args.train:
-        model = train_model(args.atomic_per_class)
+        model = train_model(args.atomic_per_class, args.struct_per_class)
         save_model(model, args.save)
     elif args.load:
         model = load_model(args.load)
@@ -354,10 +547,10 @@ def main():
         return
 
     if args.test:
-        test_model(model, args.atomic_per_class)
+        test_model(model, args.atomic_per_class, args.struct_per_class)
     if args.predict:
-        sym, conf = predict_atomic(model, load_image(args.predict))
-        print(f"Predicted symbol: {sym} (conf={conf:.3f})")
+        st, probs = predict_struct(model, load_image(args.predict))
+        print(f"Predicted structure: {st} (conf={float(probs.max()):.3f})")
 
 
 if __name__ == "__main__":
