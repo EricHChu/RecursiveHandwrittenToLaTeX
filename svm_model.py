@@ -1,5 +1,5 @@
-# P5b SVM Pipeline - Milestone 2: Atomic HOG-SVM + Structural Clip+PCA RBF-SVM
-# Trains and validates both 26-class atomic and 6-class structural layout SVMs.
+# P5b SVM Pipeline - Milestone 2: Basic Complex Structure Splitters (1/3, x^2, x_i, sqrt)
+# Classifies and splits single-level complex structures into atomic symbols.
 
 import argparse
 import pickle
@@ -438,6 +438,84 @@ def extract_struct_features(img):
     ])
 
 
+# Finds connected components above a minimum pixel area
+# Params: img is a 2D float32 image, thresh is ink threshold, min_area is minimum blob pixels
+# Returns: (binary_mask, label_image, list_of_regionprops)
+def get_components(img, thresh=0.20, min_area=4):
+    binary = (img > thresh).astype(np.uint8)
+    lbl = label(binary > 0, connectivity=2)
+    props = []
+    for p in regionprops(lbl):
+        if p.area >= min_area:
+            props.append(p)
+    return binary, lbl, props
+
+
+# Extracts a tight image crop containing only pixels where mask is True
+# Params: img is a 2D float32 image, mask is a 2D boolean array, margin is border pixels
+# Returns: 2D float32 cropped image
+def mask_crop(img, mask, margin=2):
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return np.zeros((4, 4), dtype=np.float32)
+    y0 = max(0, int(ys.min()) - margin)
+    y1 = min(img.shape[0], int(ys.max()) + 1 + margin)
+    x0 = max(0, int(xs.min()) - margin)
+    x1 = min(img.shape[1], int(xs.max()) + 1 + margin)
+    out = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+    sub_mask = mask[y0:y1, x0:x1]
+    out[sub_mask] = img[y0:y1, x0:x1][sub_mask]
+    return out
+
+
+# Sort key helper that orders connected components left-to-right then top-to-bottom
+# Params: prop is a skimage RegionProperties object
+# Returns: (x0, y0) tuple
+def component_sort_key(prop):
+    return (prop.bbox[1], prop.bbox[0])
+
+
+# Groups connected components whose horizontal x-intervals overlap into vertical columns
+# Params: cr is a tightly cropped 2D float32 image
+# Returns: list of group dicts containing labels, crop, mask, bbox coords, width, height, and cy
+def group_x_components(cr):
+    _, lbl, props = get_components(cr)
+    if len(props) == 0:
+        return []
+
+    # Sort blobs left-to-right and merge overlapping horizontal intervals
+    props_sorted = sorted(props, key=component_sort_key)
+    groups = []
+    for p in props_sorted:
+        y0, x0, y1, x1 = p.bbox
+        if len(groups) == 0:
+            groups.append({"labels": [p.label], "y0": y0, "x0": x0, "y1": y1, "x1": x1})
+            continue
+
+        prev = groups[-1]
+        overlap = min(prev["x1"], x1) - max(prev["x0"], x0)
+        min_w = max(1, min(prev["x1"] - prev["x0"], x1 - x0))
+        is_contained = (x0 >= prev["x0"] and x1 <= prev["x1"])
+
+        if overlap > 0 and (overlap >= 0.15 * min_w or is_contained):
+            prev["labels"].append(p.label)
+            prev["y0"] = min(prev["y0"], y0)
+            prev["x0"] = min(prev["x0"], x0)
+            prev["y1"] = max(prev["y1"], y1)
+            prev["x1"] = max(prev["x1"], x1)
+        else:
+            groups.append({"labels": [p.label], "y0": y0, "x0": x0, "y1": y1, "x1": x1})
+
+    # Attach crop, mask, and size stats to every x-group
+    for g in groups:
+        mask = np.isin(lbl, g["labels"])
+        g["mask"] = mask
+        g["crop"] = mask_crop(cr, mask, margin=2)
+        g["h"] = max(1, g["y1"] - g["y0"])
+        g["w"] = max(1, g["x1"] - g["x0"])
+        g["cy"] = 0.5 * (g["y0"] + g["y1"])
+    return groups
+
 
 # Predicts the 26-class atomic symbol and confidence for one leaf crop
 # Params: model is the P5b model dict, img is a 2D float32 crop
@@ -460,6 +538,295 @@ def predict_struct(model, img):
     best_idx = int(np.argmax(probs))
     return model["struct_classes"][best_idx], probs
 
+
+# Detects an outer square-root radical and returns the cropped expression inside it
+# Params: img is a 2D float32 region
+# Returns: cropped 2D float32 radicand image, or None if no valid radical is found
+def find_radical_split(img):
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    h, w = cr.shape[:2]
+    _, lbl, props = get_components(cr)
+    if len(props) < 2:
+        return None
+
+    best_inside = None
+    best_score = -1.0
+
+    # Check each large component to see if it has a radical roof on top and hook on the left
+    for p in props:
+        y0, x0, y1, x1 = p.bbox
+        pw = x1 - x0
+        ph = y1 - y0
+        if pw < 0.55 * w or ph < 0.52 * h:
+            continue
+
+        comp_mask = (lbl == p.label)
+        roof_h = max(3, int(round(0.32 * ph)))
+        right_top = comp_mask[y0:min(y1, y0 + roof_h), x0 + int(0.25 * pw):x1]
+        if right_top.size == 0:
+            continue
+        roof_cov = float(right_top.any(axis=0).mean())
+        if roof_cov < 0.65:
+            continue
+
+        left_bot = comp_mask[y0 + int(0.55 * ph):y1, x0:x0 + max(3, int(0.45 * pw))]
+        if not np.any(left_bot):
+            continue
+
+        right_bot = comp_mask[y0 + int(0.45 * ph):y1, x0 + int(0.42 * pw):x1]
+        if right_bot.size == 0 or float(right_bot.mean()) > 0.08:
+            continue
+
+        # Collect all other blobs enclosed beneath the radical roof
+        inside_labels = []
+        inside_area = 0
+        other_area = 0
+        for q in props:
+            if q.label == p.label:
+                continue
+            other_area += q.area
+            qy0, qx0, qy1, qx1 = q.bbox
+            qcy = 0.5 * (qy0 + qy1)
+            qcx = 0.5 * (qx0 + qx1)
+            if (x0 + 0.12 * pw <= qcx <= x1 + 0.12 * pw) and (y0 + 0.08 * ph <= qcy <= y1 + 0.25 * ph):
+                inside_labels.append(q.label)
+                inside_area += q.area
+
+        if len(inside_labels) == 0 or inside_area < 0.70 * max(1, other_area):
+            continue
+
+        score = roof_cov * (pw / max(1, w)) * (ph / max(1, h))
+        if score > best_score:
+            best_score = score
+            best_inside = inside_labels
+
+    if best_inside is None:
+        return None
+
+    # Subtract the radical stroke by masking only the enclosed inner blobs
+    body_mask = np.isin(lbl, best_inside)
+    body_crop = mask_crop(cr, body_mask, margin=3)
+    if body_crop.max() < 0.15:
+        return None
+    return body_crop
+
+
+# Checks whether a horizontal bar plus one blob above and below is actually a division sign
+# Params: bar_prop is the bar component, above_props and below_props are blob lists, h is image height
+# Returns: True if the geometry matches a compact \div symbol, else False
+def looks_like_div_symbol(bar_prop, above_props, below_props, h):
+    if len(above_props) != 1 or len(below_props) != 1:
+        return False
+    by0, bx0, by1, bx1 = bar_prop.bbox
+    bw = max(1, bx1 - bx0)
+    ay0, ax0, ay1, ax1 = above_props[0].bbox
+    py0, px0, py1, px1 = below_props[0].bbox
+    ah, aw = ay1 - ay0, ax1 - ax0
+    ph, pw = py1 - py0, px1 - px0
+
+    # Both dots must be compact and small compared to the bar width and total height
+    return (
+        aw < 0.42 * bw and pw < 0.42 * bw
+        and ah < 0.30 * h and ph < 0.30 * h
+        and max(aw / max(1, ah), ah / max(1, aw)) < 2.6
+        and max(pw / max(1, ph), ph / max(1, pw)) < 2.6
+    )
+
+
+# Finds the main horizontal fraction bar and splits the image into numerator and denominator
+# Params: img is a 2D float32 region, model is the P5b model dict (used to avoid splitting \div)
+# Returns: (num_crop, den_crop) tuple, or None if no valid fraction bar is found
+def find_fraction_split(img, model):
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    h, w = cr.shape[:2]
+    binary, lbl, props = get_components(cr)
+    if len(props) < 3:
+        return None
+
+    best_split = None
+    best_score = -1.0
+
+    # Check every wide, flat interior component as a candidate fraction bar
+    for p in props:
+        y0, x0, y1, x1 = p.bbox
+        bw = x1 - x0
+        bh = max(1, y1 - y0)
+        cy = 0.5 * (y0 + y1)
+
+        if bw < 0.42 * w or (bw / bh) < 2.8:
+            continue
+        if cy < 0.14 * h or cy > 0.86 * h:
+            continue
+
+        comp_mask = (lbl == p.label)
+        x_cov = float(comp_mask[y0:y1, x0:x1].any(axis=0).mean())
+        if x_cov < 0.80:
+            continue
+
+        # Partition all other blobs into above, below, or outside the bar span
+        above_props = []
+        below_props = []
+        outside_area = 0
+        inside_area = 0
+        pad_x = max(4, int(0.12 * bw))
+        for q in props:
+            if q.label == p.label:
+                continue
+            qy0, qx0, qy1, qx1 = q.bbox
+            qcy = 0.5 * (qy0 + qy1)
+            qcx = 0.5 * (qx0 + qx1)
+            if x0 - pad_x <= qcx <= x1 + pad_x:
+                inside_area += q.area
+                if qcy < cy:
+                    above_props.append(q)
+                else:
+                    below_props.append(q)
+            else:
+                outside_area += q.area
+
+        if len(above_props) == 0 or len(below_props) == 0:
+            continue
+        if outside_area > 0.25 * max(1, inside_area):
+            continue
+
+        # Do not split a \div symbol into a fake fraction
+        if looks_like_div_symbol(p, above_props, below_props, h):
+            pred_sym, conf = predict_atomic(model, cr)
+            if pred_sym == "\\div" and conf > 0.35:
+                continue
+
+        # Prefer the widest centered horizontal bar so outer fractions split first
+        score = (bw / max(1, w)) * 2.0 + 0.5 * (1.0 - abs(cy / h - 0.5))
+        if score > best_score:
+            best_score = score
+            best_split = (above_props, below_props)
+
+    if best_split is not None:
+        above_props, below_props = best_split
+        above_labels = [q.label for q in above_props]
+        below_labels = [q.label for q in below_props]
+        num_crop = mask_crop(cr, np.isin(lbl, above_labels), margin=3)
+        den_crop = mask_crop(cr, np.isin(lbl, below_labels), margin=3)
+        if num_crop.max() >= 0.15 and den_crop.max() >= 0.15:
+            return num_crop, den_crop
+
+    # Fallback: morphological horizontal opening in case a stroke touches the bar
+    if len(props) <= 4 and w <= 1.6 * h:
+        pred_sym, conf = predict_atomic(model, cr)
+        if pred_sym == "\\div" and conf > 0.25:
+            return None
+
+    klen = max(9, int(round(w * 0.45)))
+    if klen < w:
+        opened = opening(binary > 0, np.ones((1, klen), dtype=np.uint8))
+        oprops = regionprops(label(opened, connectivity=2))
+        if len(oprops) > 0:
+            widest = oprops[0]
+            for op in oprops[1:]:
+                if (op.bbox[3] - op.bbox[1]) > (widest.bbox[3] - widest.bbox[1]):
+                    widest = op
+            oy0, ox0, oy1, ox1 = widest.bbox
+            ocy = 0.5 * (oy0 + oy1)
+            if (ox1 - ox0) >= 0.50 * w and 0.18 * h < ocy < 0.82 * h:
+                num_crop = crop_tight(cr[:max(1, oy0 - 1), :], threshold=0.14, margin=2)
+                den_crop = crop_tight(cr[min(h - 1, oy1 + 1):, :], threshold=0.14, margin=2)
+                if (num_crop > 0.2).sum() >= 10 and (den_crop > 0.2).sum() >= 10:
+                    return num_crop, den_crop
+    return None
+
+
+# Splits a region predicted as EXPONENT or SUBSCRIPT into (base_crop, script_crop)
+# Params: img is a 2D float32 region, expected_kind is "EXPONENT" or "SUBSCRIPT"
+# Returns: (base_crop, script_crop) tuple, or None if it cannot be split
+def find_script_split(img, expected_kind):
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    groups = group_x_components(cr)
+    if len(groups) < 2:
+        return None
+
+    # Measure the vertical span of the main base symbols on the left
+    base_h = max(g["h"] for g in groups[:-1])
+    base_y0 = min(g["y0"] for g in groups[:-1] if g["h"] >= 0.7 * base_h)
+    base_y1 = max(g["y1"] for g in groups[:-1] if g["h"] >= 0.7 * base_h)
+    bh = max(1.0, float(base_y1 - base_y0))
+
+    # Walk backward from the rightmost group to find where the script begins
+    split_idx = None
+    for idx in range(len(groups) - 1, 0, -1):
+        g = groups[idx]
+        if expected_kind == "EXPONENT":
+            is_script = (g["cy"] < base_y0 + 0.42 * bh) and (g["y1"] < base_y0 + 0.68 * bh)
+        else:
+            is_script = (g["cy"] > base_y0 + 0.65 * bh) and (g["y0"] > base_y0 + 0.35 * bh)
+        if is_script:
+            split_idx = idx
+        else:
+            break
+
+    # Fallback: split at the highest (EXPONENT) or lowest (SUBSCRIPT) group on the right
+    if split_idx is None:
+        cys = [g["cy"] for g in groups]
+        if expected_kind == "EXPONENT":
+            split_idx = int(np.argmin(cys[1:])) + 1
+        else:
+            split_idx = int(np.argmax(cys[1:])) + 1
+
+    # Merge masks on each side of the split index
+    base_mask = np.zeros_like(groups[0]["mask"])
+    for g in groups[:split_idx]:
+        base_mask = base_mask | g["mask"]
+    script_mask = np.zeros_like(groups[0]["mask"])
+    for g in groups[split_idx:]:
+        script_mask = script_mask | g["mask"]
+
+    base_crop = mask_crop(cr, base_mask, margin=2)
+    script_crop = mask_crop(cr, script_mask, margin=2)
+    if base_crop.max() < 0.15 or script_crop.max() < 0.15:
+        return None
+    return base_crop, script_crop
+
+
+
+# Parses a single-level basic complex structure (e.g., 1/3, x^2, x_i, sqrt(x)) into LaTeX
+# Params: model is the P5b model dict, img is a 2D float32 image
+# Returns: predicted LaTeX string for one level of structure
+def parse_basic_structure(model, img):
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    if cr.max() < 0.15:
+        return ""
+
+    _, _, props = get_components(cr)
+    if len(props) <= 1:
+        sym, _ = predict_atomic(model, cr)
+        return sym
+
+    _, probs = predict_struct(model, cr)
+    for idx in np.argsort(probs)[::-1]:
+        stype = model["struct_classes"][int(idx)]
+        if stype == "ATOMIC":
+            sym, _ = predict_atomic(model, cr)
+            return sym
+        elif stype == "FRACTION":
+            frac = find_fraction_split(cr, model)
+            if frac is not None:
+                num_sym, _ = predict_atomic(model, frac[0])
+                den_sym, _ = predict_atomic(model, frac[1])
+                return "\\frac{" + num_sym + "}{" + den_sym + "}"
+        elif stype == "SQRT":
+            inside = find_radical_split(cr)
+            if inside is not None:
+                in_sym, _ = predict_atomic(model, inside)
+                return "\\sqrt{" + in_sym + "}"
+        elif stype in ("EXPONENT", "SUBSCRIPT"):
+            sp = find_script_split(cr, stype)
+            if sp is not None:
+                base_sym, _ = predict_atomic(model, sp[0])
+                sc_sym, _ = predict_atomic(model, sp[1])
+                op = "^" if stype == "EXPONENT" else "_"
+                return base_sym + op + "{" + sc_sym + "}"
+
+    sym, _ = predict_atomic(model, cr)
+    return sym
 
 
 # Trains both the 26-class Atomic HOG-SVM and 6-class Structural Clip+PCA SVM on load_dataset_simple
@@ -549,14 +916,12 @@ def test_model(model, atomic_per_class=800, struct_per_class=400):
     atomic_ds = load_atomic_dataset(atomic_per_class)
     struct_ds = load_struct_dataset(struct_per_class)
 
-    # 1. Evaluate Atomic SVM on held-out real symbols
     X_atom_test = []
     for i in range(len(atomic_ds["X_test"])):
         X_atom_test.append(extract_atomic_features(atomic_ds["X_test"][i], atomic_ds["raw_wh_test"][i]))
     atom_preds = model["atomic_svm"].predict(np.vstack(X_atom_test))
     atomic_acc = float((atom_preds == atomic_ds["y_test"]).mean())
 
-    # 2. Evaluate Structural SVM on held-out 6-class layout crops
     X_struct_test = []
     for img in struct_ds["X_test"]:
         X_struct_test.append(extract_struct_features(img))
@@ -569,14 +934,14 @@ def test_model(model, atomic_per_class=800, struct_per_class=400):
     return {"atomic_acc": atomic_acc, "struct_acc": struct_acc}
 
 
-# Parses CLI arguments to train, save, load, test, or classify structural layouts
+# Parses CLI arguments to train, save, load, test, or parse basic complex structures
 def main():
-    parser = argparse.ArgumentParser(description="P5b Atomic + Structural SVM Pipeline")
+    parser = argparse.ArgumentParser(description="P5b Basic Complex Structure Pipeline")
     parser.add_argument("--train", action="store_true", help="Train a new P5b model")
     parser.add_argument("--save", type=str, default="p5b_model.pkl", help="Where to save a trained model")
     parser.add_argument("--load", type=str, default="", help="Load an existing model from disk")
     parser.add_argument("--test", action="store_true", help="Evaluate atomic and structural SVMs")
-    parser.add_argument("--predict", type=str, default="", help="Predict structural layout for one image file")
+    parser.add_argument("--predict", type=str, default="", help="Parse a basic complex structure image")
     parser.add_argument("--atomic-per-class", type=int, default=800, help="Atomic training images per class")
     parser.add_argument("--struct-per-class", type=int, default=400, help="Structural training images per class")
     args = parser.parse_args()
@@ -593,8 +958,7 @@ def main():
     if args.test:
         test_model(model, args.atomic_per_class, args.struct_per_class)
     if args.predict:
-        st, probs = predict_struct(model, load_image(args.predict))
-        print(f"Predicted structure: {st} (conf={float(probs.max()):.3f})")
+        print("Predicted LaTeX:", parse_basic_structure(model, load_image(args.predict)))
 
 
 if __name__ == "__main__":
