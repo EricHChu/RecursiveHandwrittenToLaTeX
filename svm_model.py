@@ -1,5 +1,5 @@
-# P5b SVM Pipeline - Milestone 2: Basic Complex Structure Splitters (1/3, x^2, x_i, sqrt)
-# Classifies and splits single-level complex structures into atomic symbols.
+# P5b SVM Pipeline - Milestone 3: Recursive Model for Nested Complex Structures
+# Recursively parses nested fractions, roots, exponents, and subscripts into LaTeX.
 
 import argparse
 import pickle
@@ -787,46 +787,78 @@ def find_script_split(img, expected_kind):
 
 
 
-# Parses a single-level basic complex structure (e.g., 1/3, x^2, x_i, sqrt(x)) into LaTeX
-# Params: model is the P5b model dict, img is a 2D float32 image
-# Returns: predicted LaTeX string for one level of structure
-def parse_basic_structure(model, img):
+# Recursively parses an equation crop into LaTeX using P5b (Struct-SVM G+C+P + Atomic SVM)
+# Params: model is the P5b model dict, img is a 2D float32 image, depth is current recursion depth
+# Returns: predicted LaTeX string
+def parse_equation(model, img, depth=0):
+    # Stop cleanly on blank crops or excessive recursion depth
     cr = crop_tight(img, threshold=0.14, margin=2)
-    if cr.max() < 0.15:
+    if cr.max() < 0.15 or depth > 8:
         return ""
 
+    # Base case: a single connected blob goes directly to the atomic SVM
     _, _, props = get_components(cr)
     if len(props) <= 1:
         sym, _ = predict_atomic(model, cr)
         return sym
 
+    # Physical Guard (G): block ATOMIC if there are >= 4 blobs or >= 2 horizontal x-groups
+    forbid_atomic = False
+    if len(props) >= 4 or len(group_x_components(cr)) >= 2:
+        forbid_atomic = True
+
+    # Ask the Structural SVM (Clip + PCA + RBF-SVM) for probabilities over all 6 layouts
     _, probs = predict_struct(model, cr)
-    for idx in np.argsort(probs)[::-1]:
+    ranked_indices = np.argsort(probs)[::-1]
+
+    # Try each predicted layout from highest probability to lowest until one splits cleanly
+    for idx in ranked_indices:
         stype = model["struct_classes"][int(idx)]
+
         if stype == "ATOMIC":
+            if forbid_atomic:
+                continue
             sym, _ = predict_atomic(model, cr)
             return sym
+
         elif stype == "FRACTION":
             frac = find_fraction_split(cr, model)
             if frac is not None:
-                num_sym, _ = predict_atomic(model, frac[0])
-                den_sym, _ = predict_atomic(model, frac[1])
-                return "\\frac{" + num_sym + "}{" + den_sym + "}"
-        elif stype == "SQRT":
-            inside = find_radical_split(cr)
-            if inside is not None:
-                in_sym, _ = predict_atomic(model, inside)
-                return "\\sqrt{" + in_sym + "}"
-        elif stype in ("EXPONENT", "SUBSCRIPT"):
-            sp = find_script_split(cr, stype)
-            if sp is not None:
-                base_sym, _ = predict_atomic(model, sp[0])
-                sc_sym, _ = predict_atomic(model, sp[1])
-                op = "^" if stype == "EXPONENT" else "_"
-                return base_sym + op + "{" + sc_sym + "}"
+                num_crop, den_crop = frac
+                num_latex = parse_equation(model, num_crop, depth + 1)
+                den_latex = parse_equation(model, den_crop, depth + 1)
+                return "\\frac{" + num_latex + "}{" + den_latex + "}"
 
+        elif stype == "SQRT":
+            inside_crop = find_radical_split(cr)
+            if inside_crop is not None:
+                inside_latex = parse_equation(model, inside_crop, depth + 1)
+                return "\\sqrt{" + inside_latex + "}"
+
+        elif stype == "EXPONENT" or stype == "SUBSCRIPT":
+            script_split = find_script_split(cr, stype)
+            if script_split is not None:
+                base_crop, script_crop = script_split
+                base_latex = parse_equation(model, base_crop, depth + 1)
+                script_latex = parse_equation(model, script_crop, depth + 1)
+                op = "^" if stype == "EXPONENT" else "_"
+                return base_latex + op + "{" + script_latex + "}"
+
+
+    # Final fallback if no structural split matched
     sym, _ = predict_atomic(model, cr)
     return sym
+
+
+# Predicts the LaTeX string for either a file path or an already-loaded 2D numpy image
+# Params: model is the P5b model dict, image_or_path is a filepath string or 2D numpy array
+# Returns: predicted LaTeX string
+def predict_equation(model, image_or_path):
+    if isinstance(image_or_path, str):
+        img = load_image(image_or_path)
+    else:
+        img = image_or_path.astype(np.float32)
+    return parse_equation(model, img, depth=0)
 
 
 # Trains both the 26-class Atomic HOG-SVM and 6-class Structural Clip+PCA SVM on load_dataset_simple
@@ -934,18 +966,21 @@ def test_model(model, atomic_per_class=800, struct_per_class=400):
     return {"atomic_acc": atomic_acc, "struct_acc": struct_acc}
 
 
-# Parses CLI arguments to train, save, load, test, or parse basic complex structures
+# Parses CLI arguments to train, save, load, test, or predict with P5b
+# Params: none (reads sys.argv)
+# Returns: None
 def main():
-    parser = argparse.ArgumentParser(description="P5b Basic Complex Structure Pipeline")
+    parser = argparse.ArgumentParser(description="Standalone P5b Handwritten Math to LaTeX Pipeline")
     parser.add_argument("--train", action="store_true", help="Train a new P5b model")
     parser.add_argument("--save", type=str, default="p5b_model.pkl", help="Where to save a trained model")
     parser.add_argument("--load", type=str, default="", help="Load an existing model from disk")
-    parser.add_argument("--test", action="store_true", help="Evaluate atomic and structural SVMs")
-    parser.add_argument("--predict", type=str, default="", help="Parse a basic complex structure image")
+    parser.add_argument("--test", action="store_true", help="Evaluate the model on held-out test sets")
+    parser.add_argument("--predict", type=str, default="", help="Predict LaTeX for one image file")
     parser.add_argument("--atomic-per-class", type=int, default=800, help="Atomic training images per class")
     parser.add_argument("--struct-per-class", type=int, default=400, help="Structural training images per class")
     args = parser.parse_args()
 
+    # Either train a new model or load one from disk
     if args.train:
         model = train_model(args.atomic_per_class, args.struct_per_class)
         save_model(model, args.save)
@@ -955,10 +990,14 @@ def main():
         parser.print_help()
         return
 
+    # Run evaluation if requested
     if args.test:
         test_model(model, args.atomic_per_class, args.struct_per_class)
+
+    # Predict LaTeX on a single image file if requested
     if args.predict:
-        print("Predicted LaTeX:", parse_basic_structure(model, load_image(args.predict)))
+        latex = predict_equation(model, args.predict)
+        print("Predicted LaTeX:", latex)
 
 
 if __name__ == "__main__":
