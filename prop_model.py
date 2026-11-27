@@ -1,5 +1,5 @@
-# Project Proposal Pipeline - Milestone 2: K-Means Basic Complex Structure Splitters
-# Splits basic fractions, square roots, exponents, and subscripts into atomic symbols.
+# Project Proposal Pipeline - Milestone 3: Recursive Parse Tree for Nested Structures
+# Builds a recursive parse tree for nested fractions, roots, exponents, and subscripts.
 
 import argparse
 import pickle
@@ -696,46 +696,113 @@ def kmeans_split_script(img, expected_kind):
 
 
 
-# Parses a single-level basic complex structure (e.g., 1/3, x^2, x_i, sqrt(x)) into LaTeX
-# Params: model is the proposal model dict, img is a 2D float32 image
-# Returns: predicted LaTeX string for one level of structure
-def parse_basic_structure(model, img):
+# Builds a recursive parse tree using structural Logistic Regression and K-Means splitters
+# Params: model is the proposal model dict, img is a 2D float32 crop, depth is current recursion depth
+# Returns: node dictionary with kind, symbol, top_k, and children
+def build_parse_tree(model, img, depth=0):
+    # Stop cleanly on empty crops or excessive recursion depth
     cr = crop_tight(img, threshold=0.14, margin=2)
-    if cr.max() < 0.15:
-        return ""
+    if cr.max() < 0.15 or depth > 8:
+        return {"kind": "EMPTY", "symbol": "", "top_k": [], "children": []}
 
+    # Base case: a single connected blob goes directly to atomic Logistic Regression
     _, _, comps = get_components(cr)
     if len(comps) <= 1:
-        sym, _ = predict_atomic(model, cr)
-        return sym
+        top_k = predict_atomic_top_k(model, cr, k=5)
+        return {"kind": "ATOMIC", "symbol": top_k[0][0], "top_k": top_k, "children": []}
 
+    # Guard rule: >= 4 blobs or >= 2 horizontal columns cannot be a single atomic symbol
+    forbid_atomic = (len(comps) >= 4) or (len(group_x_components(cr)) >= 2)
+
+    # Ask structural Logistic Regression for ranked layout probabilities and try each split in order
     _, probs = predict_struct(model, cr)
     for idx in np.argsort(probs)[::-1]:
         stype = model["struct_classes"][int(idx)]
+
         if stype == "ATOMIC":
-            sym, _ = predict_atomic(model, cr)
-            return sym
+            if forbid_atomic:
+                continue
+            top_k = predict_atomic_top_k(model, cr, k=5)
+            return {"kind": "ATOMIC", "symbol": top_k[0][0], "top_k": top_k, "children": []}
+
         elif stype == "FRACTION":
             frac = kmeans_split_fraction(cr, model)
             if frac is not None:
-                num_sym, _ = predict_atomic(model, frac[0])
-                den_sym, _ = predict_atomic(model, frac[1])
-                return "\\frac{" + num_sym + "}{" + den_sym + "}"
-        elif stype == "SQRT":
-            inside = kmeans_split_sqrt(cr)
-            if inside is not None:
-                in_sym, _ = predict_atomic(model, inside)
-                return "\\sqrt{" + in_sym + "}"
-        elif stype in ("EXPONENT", "SUBSCRIPT"):
-            sp = kmeans_split_script(cr, stype)
-            if sp is not None:
-                base_sym, _ = predict_atomic(model, sp[0])
-                sc_sym, _ = predict_atomic(model, sp[1])
-                op = "^" if stype == "EXPONENT" else "_"
-                return base_sym + op + "{" + sc_sym + "}"
+                num_node = build_parse_tree(model, frac[0], depth + 1)
+                den_node = build_parse_tree(model, frac[1], depth + 1)
+                return {"kind": "FRACTION", "symbol": "", "top_k": [], "children": [num_node, den_node]}
 
-    sym, _ = predict_atomic(model, cr)
-    return sym
+        elif stype == "SQRT":
+            inside_crop = kmeans_split_sqrt(cr)
+            if inside_crop is not None:
+                inside_node = build_parse_tree(model, inside_crop, depth + 1)
+                return {"kind": "SQRT", "symbol": "", "top_k": [], "children": [inside_node]}
+
+        elif stype == "EXPONENT" or stype == "SUBSCRIPT":
+            script_split = kmeans_split_script(cr, stype)
+            if script_split is not None:
+                base_node = build_parse_tree(model, script_split[0], depth + 1)
+                script_node = build_parse_tree(model, script_split[1], depth + 1)
+                return {"kind": stype, "symbol": "", "top_k": [], "children": [base_node, script_node]}
+
+
+    # Final fallback if no structural split matched
+    top_k = predict_atomic_top_k(model, cr, k=5)
+    return {"kind": "ATOMIC", "symbol": top_k[0][0], "top_k": top_k, "children": []}
+
+
+
+# Applies explicit LaTeX formatting rules to convert a parse tree into a LaTeX string
+# Params: node is a parse tree node dict
+# Returns: formatted LaTeX string
+def format_latex_rules(node):
+    kind = node["kind"]
+
+    # Base formatting rules for empty and atomic nodes
+    if kind == "EMPTY":
+        return ""
+    if kind == "ATOMIC":
+        return node["symbol"]
+
+    # Structural formatting rules for fractions, roots, scripts, and sequences
+    if kind == "FRACTION" and len(node["children"]) == 2:
+        return "\\frac{" + format_latex_rules(node["children"][0]) + "}{" + format_latex_rules(node["children"][1]) + "}"
+    if kind == "SQRT" and len(node["children"]) == 1:
+        return "\\sqrt{" + format_latex_rules(node["children"][0]) + "}"
+    if kind == "EXPONENT" and len(node["children"]) == 2:
+        base = format_latex_rules(node["children"][0])
+        exp = format_latex_rules(node["children"][1])
+        return base + "^{" + exp + "}" if exp != "" else base
+    if kind == "SUBSCRIPT" and len(node["children"]) == 2:
+        base = format_latex_rules(node["children"][0])
+        sub = format_latex_rules(node["children"][1])
+        return base + "_{" + sub + "}" if sub != "" else base
+
+    # SEQUENCE formatting rule: join formatted children left-to-right
+    parts = []
+    for child in node["children"]:
+        parts.append(format_latex_rules(child))
+    return "".join(parts)
+
+
+
+# Recursively parses a nested structure crop into LaTeX using the proposal parse tree
+# Params: model is the proposal model dict, img is a 2D float32 image, depth is current recursion depth
+# Returns: predicted LaTeX string
+def parse_equation(model, img, depth=0):
+    tree = build_parse_tree(model, img, depth=depth)
+    return format_latex_rules(tree)
+
+
+# Predicts the LaTeX string for either a file path or an already-loaded 2D numpy image
+# Params: model is the proposal model dict, image_or_path is a filepath string or 2D numpy array
+# Returns: predicted LaTeX string
+def predict_equation(model, image_or_path):
+    if isinstance(image_or_path, str):
+        img = load_image(image_or_path)
+    else:
+        img = image_or_path.astype(np.float32)
+    return parse_equation(model, img, depth=0)
 
 
 # Trains K-Means quantizers and both Logistic Regression classifiers on load_dataset_simple
@@ -846,18 +913,21 @@ def test_model(model, atomic_per_class=800, struct_per_class=400):
     return {"atomic_acc": atomic_acc, "struct_acc": struct_acc}
 
 
-# Parses CLI arguments to train, save, load, test, or parse basic complex structures
+# Parses CLI arguments to train, save, load, test, or predict with the proposal pipeline
+# Params: none (reads sys.argv)
+# Returns: None
 def main():
-    parser = argparse.ArgumentParser(description="Proposal Basic Complex Structure Pipeline")
-    parser.add_argument("--train", action="store_true", help="Train atomic and structural models")
+    parser = argparse.ArgumentParser(description="Standalone Proposal Handwritten Math to LaTeX Pipeline")
+    parser.add_argument("--train", action="store_true", help="Train a new proposal model")
     parser.add_argument("--save", type=str, default="proposal_model.pkl", help="Where to save a trained model")
     parser.add_argument("--load", type=str, default="", help="Load an existing model from disk")
-    parser.add_argument("--test", action="store_true", help="Evaluate atomic and structural classifiers")
-    parser.add_argument("--predict", type=str, default="", help="Parse a basic complex structure image")
+    parser.add_argument("--test", action="store_true", help="Evaluate the model on held-out test sets")
+    parser.add_argument("--predict", type=str, default="", help="Predict LaTeX for one image file")
     parser.add_argument("--atomic-per-class", type=int, default=800, help="Atomic training images per class")
     parser.add_argument("--struct-per-class", type=int, default=400, help="Structural training images per class")
     args = parser.parse_args()
 
+    # Either train a new model or load an existing one from disk
     if args.train:
         model = train_model(args.atomic_per_class, args.struct_per_class)
         save_model(model, args.save)
@@ -867,10 +937,11 @@ def main():
         parser.print_help()
         return
 
+    # Run evaluation or single-image prediction if requested
     if args.test:
         test_model(model, args.atomic_per_class, args.struct_per_class)
     if args.predict:
-        print("Predicted LaTeX:", parse_basic_structure(model, load_image(args.predict)))
+        print("Predicted LaTeX:", predict_equation(model, args.predict))
 
 
 if __name__ == "__main__":
