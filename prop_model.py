@@ -1,5 +1,5 @@
-# Project Proposal Pipeline - Milestone 3: Recursive Parse Tree for Nested Structures
-# Builds a recursive parse tree for nested fractions, roots, exponents, and subscripts.
+# Project Proposal Pipeline - Milestone 3: Recursive Parse Tree + Rule-Based Inference Engine
+# Applies bottom-up contextual math inference rules over recursive parse trees.
 
 import argparse
 import pickle
@@ -751,6 +751,71 @@ def build_parse_tree(model, img, depth=0):
     return {"kind": "ATOMIC", "symbol": top_k[0][0], "top_k": top_k, "children": []}
 
 
+# Looks up a symbol's probability inside an ATOMIC node's top-k guesses
+# Params: node is a parse tree node dict, target_sym is the symbol string to look up
+# Returns: probability float (0.0 if not in top_k)
+def get_candidate_prob(node, target_sym):
+    for sym, prob in node["top_k"]:
+        if sym == target_sym:
+            return prob
+    return 0.0
+
+
+# Applies rule-based contextual math inference rules bottom-up across the parse tree
+# Params: node is a parse tree node dict, parent_kind is the parent node's layout kind
+# Returns: None (updates node symbols in place)
+def apply_inference_rules(node, parent_kind="ROOT"):
+    # Apply rules to child nodes first (bottom-up forward chaining)
+    for child in node["children"]:
+        apply_inference_rules(child, parent_kind=node["kind"])
+
+    digits_and_vars = set("0123456789abcenxyz")
+    invalid_unary_ops = {"=", "\\div", "\\ast", "\\cdot"}
+
+    # Rule 1: A standalone exponent or subscript cannot be a binary operator
+    if node["kind"] == "ATOMIC" and parent_kind in ("EXPONENT", "SUBSCRIPT") and node["symbol"] in invalid_unary_ops:
+        for sym, prob in node["top_k"]:
+            if sym in digits_and_vars and prob >= 0.02:
+                node["symbol"] = sym
+                break
+
+    # Sequence-level rules
+    if node["kind"] == "SEQUENCE" and len(node["children"]) > 0:
+        children = node["children"]
+
+        # Rule 2: A sequence cannot start with a binary operator like '=', '\div', '\ast', or '\cdot'
+        first = children[0]
+        if first["kind"] == "ATOMIC" and first["symbol"] in invalid_unary_ops:
+            for sym, prob in first["top_k"]:
+                if (sym in digits_and_vars or sym == "(") and prob >= 0.02:
+                    first["symbol"] = sym
+                    break
+
+        # Rule 3: Balance unmatched parentheses using Logistic Regression's top-k probabilities
+        open_idxs = [i for i in range(len(children)) if children[i]["kind"] == "ATOMIC" and children[i]["symbol"] == "("]
+        close_idxs = [i for i in range(len(children)) if children[i]["kind"] == "ATOMIC" and children[i]["symbol"] == ")"]
+
+        if len(open_idxs) > len(close_idxs):
+            best_node, best_p = None, 0.02
+            for i in range(open_idxs[-1] + 2, len(children)):
+                c = children[i]
+                if c["kind"] == "ATOMIC" and c["symbol"] in ("1", "7", "c", "b", "y", "("):
+                    if get_candidate_prob(c, ")") > best_p:
+                        best_p = get_candidate_prob(c, ")")
+                        best_node = c
+            if best_node is not None:
+                best_node["symbol"] = ")"
+        elif len(close_idxs) > len(open_idxs):
+            best_node, best_p = None, 0.02
+            for i in range(0, max(0, close_idxs[0] - 1)):
+                c = children[i]
+                if c["kind"] == "ATOMIC" and c["symbol"] in ("1", "c", ")"):
+                    if get_candidate_prob(c, "(") > best_p:
+                        best_p = get_candidate_prob(c, "(")
+                        best_node = c
+            if best_node is not None:
+                best_node["symbol"] = "("
+
 
 # Applies explicit LaTeX formatting rules to convert a parse tree into a LaTeX string
 # Params: node is a parse tree node dict
@@ -785,12 +850,13 @@ def format_latex_rules(node):
     return "".join(parts)
 
 
-
-# Recursively parses a nested structure crop into LaTeX using the proposal parse tree
+# Recursively parses an equation crop into LaTeX using the proposal pipeline
 # Params: model is the proposal model dict, img is a 2D float32 image, depth is current recursion depth
 # Returns: predicted LaTeX string
 def parse_equation(model, img, depth=0):
+    # Build recursive parse tree, run contextual inference rules, and format into LaTeX
     tree = build_parse_tree(model, img, depth=depth)
+    apply_inference_rules(tree, parent_kind="ROOT")
     return format_latex_rules(tree)
 
 
