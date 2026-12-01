@@ -1,5 +1,5 @@
-# P5b SVM Pipeline - Milestone 3: Recursive Model for Nested Complex Structures
-# Recursively parses nested fractions, roots, exponents, and subscripts into LaTeX.
+# Standalone P5b pipeline (ML-Gated Struct-SVM with Guard + Clip + PCA + Atomic HOG-SVM)
+# Milestone 4: Full equation component segmentation and left-to-right sequence splitting.
 
 import argparse
 import pickle
@@ -786,6 +786,104 @@ def find_script_split(img, expected_kind):
     return base_crop, script_crop
 
 
+# Checks whether an x-group looks like a flat horizontal operator such as '-' or '='
+# Params: g is an x-group dict, median_h is the median height across all x-groups
+# Returns: True if flat operator, else False
+def is_flat_operator(g, median_h):
+    return (g["h"] < 0.42 * median_h) and (g["w"] / max(1, g["h"]) > 1.35)
+
+
+# Checks whether the next x-group is a superscript or subscript of a base x-group
+# Params: base and cand are x-group dicts, median_h is median group height
+# Returns: "EXPONENT", "SUBSCRIPT", or None
+def check_script_relation(base, cand, median_h):
+    if is_flat_operator(base, median_h) or is_flat_operator(cand, median_h):
+        return None
+    bh = max(1.0, float(base["h"]))
+    gap_x = cand["x0"] - base["x1"]
+    if gap_x > 1.35 * max(bh, median_h) or cand["h"] > 0.96 * bh:
+        return None
+
+    # Superscript sits high above the base midpoint
+    if cand["cy"] < base["y0"] + 0.34 * bh and cand["y1"] < base["y1"] - 0.32 * bh and cand["y0"] < base["y0"] + 0.16 * bh:
+        return "EXPONENT"
+
+    # Subscript sits clearly below the base midpoint and drops below the baseline
+    if cand["cy"] > base["y0"] + 0.64 * bh and cand["y0"] > base["y0"] + 0.30 * bh and cand["y1"] > base["y1"] + 0.10 * bh:
+        return "SUBSCRIPT"
+    return None
+
+
+# Checks whether a following x-group continues an exponent or subscript chain (like "+1" in x^{n+1})
+# Params: base, prev_script, and nxt are x-group dicts; kind is "EXPONENT" or "SUBSCRIPT"
+# Returns: True if nxt stays in the same script band, else False
+def continues_script(base, prev_script, nxt, kind):
+    bh = max(1.0, float(base["h"]))
+    sh = max(1.0, float(prev_script["h"]))
+    if nxt["h"] > 0.85 * bh:
+        return False
+    if (nxt["x0"] - prev_script["x1"]) > 1.8 * max(sh, 0.6 * bh):
+        return False
+    if abs(nxt["cy"] - prev_script["cy"]) > 0.55 * max(sh, 0.35 * bh):
+        return False
+    if kind == "EXPONENT":
+        return (nxt["cy"] < base["y0"] + 0.34 * bh) and (nxt["y1"] < base["y1"] - 0.34 * bh)
+    return (nxt["cy"] > base["y0"] + 0.64 * bh) and (nxt["y0"] > base["y0"] + 0.32 * bh)
+
+
+# Splits a horizontal sequence into chunks while keeping each base + script chain together
+# Params: img is a 2D float32 sequence region, model is the P5b model dict
+# Returns: list of 2D float32 chunk crops ordered left-to-right
+def split_sequence(img, model):
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    groups = group_x_components(cr)
+    if len(groups) <= 1:
+        return [cr]
+
+    median_h = float(np.median([g["h"] for g in groups]))
+    non_base_ops = {"+", "-", "=", "*", "\\ast", "\\div", "("}
+    non_script_ops = {"+", "-", "=", "*", "\\ast", "\\div", "(", ")"}
+
+    chunks = []
+    i = 0
+    while i < len(groups):
+        g = groups[i]
+        rel = None
+        if not is_flat_operator(g, median_h) and i + 1 < len(groups):
+            rel = check_script_relation(g, groups[i + 1], median_h)
+
+        # Verify with the atomic SVM that operators and inline 'y' are not falsely attached as scripts
+        if rel is not None:
+            if len(g["labels"]) <= 3:
+                sym_g, conf_g = predict_atomic(model, g["crop"])
+                if sym_g in non_base_ops and conf_g > 0.45:
+                    rel = None
+            if rel is not None and len(groups[i + 1]["labels"]) <= 3:
+                nxt = groups[i + 1]
+                sym_n, conf_n = predict_atomic(model, nxt["crop"])
+                if sym_n in non_script_ops and conf_n > 0.35:
+                    rel = None
+                elif rel == "SUBSCRIPT" and sym_n == "y" and conf_n > 0.35:
+                    if nxt["y0"] < g["y0"] + 0.58 * g["h"]:
+                        rel = None
+
+        # Group the base and all following script tokens into one combined crop
+        if rel is not None:
+            comb_mask = g["mask"].copy()
+            prev_sc = groups[i + 1]
+            comb_mask = comb_mask | prev_sc["mask"]
+            j = i + 2
+            while j < len(groups) and continues_script(g, prev_sc, groups[j], rel):
+                comb_mask = comb_mask | groups[j]["mask"]
+                prev_sc = groups[j]
+                j += 1
+            chunks.append(mask_crop(cr, comb_mask, margin=2))
+            i = j
+        else:
+            chunks.append(g["crop"])
+            i += 1
+    return chunks
+
 
 # Recursively parses an equation crop into LaTeX using P5b (Struct-SVM G+C+P + Atomic SVM)
 # Params: model is the P5b model dict, img is a 2D float32 image, depth is current recursion depth
@@ -844,6 +942,13 @@ def parse_equation(model, img, depth=0):
                 op = "^" if stype == "EXPONENT" else "_"
                 return base_latex + op + "{" + script_latex + "}"
 
+        elif stype == "SEQUENCE":
+            chunks = split_sequence(cr, model)
+            if len(chunks) > 1:
+                parts = []
+                for ch_crop in chunks:
+                    parts.append(parse_equation(model, ch_crop, depth + 1))
+                return "".join(parts)
 
     # Final fallback if no structural split matched
     sym, _ = predict_atomic(model, cr)
