@@ -1,5 +1,5 @@
-# Project Proposal Pipeline - Milestone 3: Recursive Parse Tree + Rule-Based Inference Engine
-# Applies bottom-up contextual math inference rules over recursive parse trees.
+# Standalone Project Proposal Pipeline (K-Means Quantization + Recursive Logistic Regression + Rule-Based Engine)
+# Milestone 4: Full equation component segmentation via 1D horizontal K-Means sequence splitting.
 
 import argparse
 import pickle
@@ -695,6 +695,105 @@ def kmeans_split_script(img, expected_kind):
     return base_crop, script_crop
 
 
+# Checks whether an x-group looks like a flat horizontal operator such as '-' or '='
+# Params: g is an x-group dict, median_h is the median height across all x-groups
+# Returns: True if flat operator, else False
+def is_flat_operator(g, median_h):
+    return (g["h"] < 0.42 * median_h) and (g["w"] / max(1, g["h"]) > 1.35)
+
+
+# Checks whether the next x-group sits in the superscript or subscript position of a base group
+# Params: base and cand are x-group dicts, median_h is median group height
+# Returns: "EXPONENT", "SUBSCRIPT", or None
+def check_script_relation(base, cand, median_h):
+    if is_flat_operator(base, median_h) or is_flat_operator(cand, median_h):
+        return None
+    bh = max(1.0, float(base["h"]))
+    if (cand["x0"] - base["x1"]) > 1.35 * max(bh, median_h) or cand["h"] > 0.96 * bh:
+        return None
+    if cand["cy"] < base["y0"] + 0.34 * bh and cand["y1"] < base["y1"] - 0.32 * bh and cand["y0"] < base["y0"] + 0.16 * bh:
+        return "EXPONENT"
+    if cand["cy"] > base["y0"] + 0.64 * bh and cand["y0"] > base["y0"] + 0.30 * bh and cand["y1"] > base["y1"] + 0.10 * bh:
+        return "SUBSCRIPT"
+    return None
+
+
+# Checks whether a following x-group continues an exponent or subscript chain (like '+1' in x^{n+1})
+# Params: base, prev_script, and nxt are x-group dicts; kind is "EXPONENT" or "SUBSCRIPT"
+# Returns: True if nxt stays in the same script band, else False
+def continues_script(base, prev_script, nxt, kind):
+    bh, sh = max(1.0, float(base["h"])), max(1.0, float(prev_script["h"]))
+    if nxt["h"] > 0.85 * bh or (nxt["x0"] - prev_script["x1"]) > 1.8 * max(sh, 0.6 * bh):
+        return False
+    if abs(nxt["cy"] - prev_script["cy"]) > 0.55 * max(sh, 0.35 * bh):
+        return False
+    if kind == "EXPONENT":
+        return (nxt["cy"] < base["y0"] + 0.34 * bh) and (nxt["y1"] < base["y1"] - 0.34 * bh)
+    return (nxt["cy"] > base["y0"] + 0.64 * bh) and (nxt["y0"] > base["y0"] + 0.32 * bh)
+
+
+# Splits a horizontal sequence into ordered chunks using 1D horizontal K-Means clustering
+# Params: img is a 2D float32 sequence region, model is the proposal model dict
+# Returns: list of 2D float32 chunk crops ordered left-to-right
+def kmeans_split_sequence(img, model):
+    # Group vertically overlapping strokes first so fractions, '=', and '\sqrt' stay intact
+    cr = crop_tight(img, threshold=0.14, margin=2)
+    groups = group_x_components(cr)
+    if len(groups) <= 1:
+        return [cr]
+
+    # Run 1D horizontal K-Means over group x-centers to partition and order chunks left-to-right
+    xs = np.array([[g["cx"]] for g in groups], dtype=np.float32)
+    km = KMeans(n_clusters=len(groups), init=xs, n_init=1, random_state=42)
+    cids = km.fit_predict(xs)
+    ordered_groups = []
+    for cid in np.argsort(km.cluster_centers_[:, 0]):
+        for i in range(len(groups)):
+            if int(cids[i]) == int(cid):
+                ordered_groups.append(groups[i])
+
+    # Walk left-to-right and keep any base + exponent/subscript chain bundled in one chunk
+    median_h = float(np.median([g["h"] for g in ordered_groups]))
+    non_base_ops = {"+", "-", "=", "\\ast", "\\div", "("}
+    non_script_ops = {"+", "-", "=", "\\ast", "\\div", "(", ")"}
+    chunks = []
+    i = 0
+
+    while i < len(ordered_groups):
+        g = ordered_groups[i]
+        rel = None
+        if not is_flat_operator(g, median_h) and i + 1 < len(ordered_groups):
+            rel = check_script_relation(g, ordered_groups[i + 1], median_h)
+
+        # Verify with atomic Logistic Regression that operators and inline 'y' are not falsely attached
+        if rel is not None and len(g["labels"]) <= 3:
+            sym_g, conf_g = predict_atomic(model, g["crop"])
+            if sym_g in non_base_ops and conf_g > 0.45:
+                rel = None
+        if rel is not None and len(ordered_groups[i + 1]["labels"]) <= 3:
+            nxt = ordered_groups[i + 1]
+            sym_n, conf_n = predict_atomic(model, nxt["crop"])
+            if sym_n in non_script_ops and conf_n > 0.35:
+                rel = None
+            elif rel == "SUBSCRIPT" and sym_n == "y" and conf_n > 0.35 and nxt["y0"] < g["y0"] + 0.58 * g["h"]:
+                rel = None
+
+        # Bundle base + script tokens into one crop, or emit the single chunk
+        if rel is not None:
+            comb_mask = g["mask"] | ordered_groups[i + 1]["mask"]
+            prev_sc = ordered_groups[i + 1]
+            j = i + 2
+            while j < len(ordered_groups) and continues_script(g, prev_sc, ordered_groups[j], rel):
+                comb_mask = comb_mask | ordered_groups[j]["mask"]
+                prev_sc = ordered_groups[j]
+                j += 1
+            chunks.append(mask_crop(cr, comb_mask, margin=2))
+            i = j
+        else:
+            chunks.append(g["crop"])
+            i += 1
+    return chunks
+
 
 # Builds a recursive parse tree using structural Logistic Regression and K-Means splitters
 # Params: model is the proposal model dict, img is a 2D float32 crop, depth is current recursion depth
@@ -745,6 +844,13 @@ def build_parse_tree(model, img, depth=0):
                 script_node = build_parse_tree(model, script_split[1], depth + 1)
                 return {"kind": stype, "symbol": "", "top_k": [], "children": [base_node, script_node]}
 
+        elif stype == "SEQUENCE":
+            chunks = kmeans_split_sequence(cr, model)
+            if len(chunks) > 1:
+                children = []
+                for ch_crop in chunks:
+                    children.append(build_parse_tree(model, ch_crop, depth + 1))
+                return {"kind": "SEQUENCE", "symbol": "", "top_k": [], "children": children}
 
     # Final fallback if no structural split matched
     top_k = predict_atomic_top_k(model, cr, k=5)
