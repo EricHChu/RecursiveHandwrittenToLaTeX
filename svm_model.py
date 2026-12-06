@@ -1,5 +1,5 @@
 # Standalone P5b pipeline (ML-Gated Struct-SVM with Guard + Clip + PCA + Atomic HOG-SVM)
-# Milestone 4: Full equation component segmentation and left-to-right sequence splitting.
+# Supports training, saving, loading, testing, and predicting handwritten math to LaTeX.
 
 import argparse
 import pickle
@@ -1045,30 +1045,124 @@ def load_model(filepath="p5b_model.pkl"):
     return model
 
 
+# Splits a LaTeX string into canonical tokens so '*' matches '\ast'
+# Params: latex is a LaTeX string
+# Returns: list of token strings
+def tokenize_latex(latex):
+    tokens = []
+    i = 0
+    while i < len(latex):
+        c = latex[i]
+        if c.isspace():
+            i += 1
+        elif c == "\\":
+            j = i + 1
+            while j < len(latex) and latex[j].isalpha():
+                j += 1
+            tokens.append(latex[i:j])
+            i = j
+        elif c == "*":
+            tokens.append("\\ast")
+            i += 1
+        else:
+            tokens.append(c)
+            i += 1
+    return tokens
 
-# Evaluates both the Atomic HOG-SVM and Structural Clip+PCA SVM on held-out test sets
+
+# Computes Levenshtein edit distance between two token lists
+# Params: seq_a and seq_b are lists of token strings
+# Returns: integer minimum edit distance
+def edit_distance(seq_a, seq_b):
+    m = len(seq_a)
+    n = len(seq_b)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            cost = 0 if seq_a[i - 1] == seq_b[j - 1] else 1
+            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+    return dp[m][n]
+
+
+# Evaluates a P5b model on held-out atomic glyphs, structural layouts, and full equations
 # Params: model is the P5b model dict, atomic_per_class/struct_per_class match the dataset splits
-# Returns: dictionary containing atomic_acc and struct_acc
+# Returns: dictionary containing atomic_acc, struct_acc, exact_match, and ter
 def test_model(model, atomic_per_class=800, struct_per_class=400):
     atomic_ds = load_atomic_dataset(atomic_per_class)
     struct_ds = load_struct_dataset(struct_per_class)
 
+    # 1. Evaluate Atomic SVM on held-out real symbols
     X_atom_test = []
     for i in range(len(atomic_ds["X_test"])):
         X_atom_test.append(extract_atomic_features(atomic_ds["X_test"][i], atomic_ds["raw_wh_test"][i]))
     atom_preds = model["atomic_svm"].predict(np.vstack(X_atom_test))
     atomic_acc = float((atom_preds == atomic_ds["y_test"]).mean())
 
+    # 2. Evaluate Structural SVM on held-out 6-class layout crops
     X_struct_test = []
     for img in struct_ds["X_test"]:
         X_struct_test.append(extract_struct_features(img))
     struct_preds = model["struct_svm"].predict(np.vstack(X_struct_test))
     struct_acc = float((struct_preds == struct_ds["y_test"]).mean())
 
-    print("\n=== P5b Atomic + Structural Evaluation Results ===")
+    # 3. Evaluate full recursive P5b pipeline on held-out non-ATOMIC equations (len <= 35)
+    t0 = time.time()
+    n_eq = 0
+    n_exact = 0
+    total_edits = 0
+    total_tokens = 0
+    by_struct = {}
+
+    for i in range(len(struct_ds["X_test"])):
+        meta = struct_ds["meta_test"][i]
+        st = meta["structure"]
+        if st == "ATOMIC" or len(meta["latex"]) > 35:
+            continue
+
+        pred = predict_equation(model, struct_ds["X_test"][i])
+        pred_toks = tokenize_latex(pred)
+        true_toks = tokenize_latex(meta["latex"])
+
+        is_exact = ("".join(pred_toks) == "".join(true_toks))
+        edits = edit_distance(pred_toks, true_toks)
+
+        n_eq += 1
+        total_edits += edits
+        total_tokens += max(1, len(true_toks))
+        if is_exact:
+            n_exact += 1
+
+        if st not in by_struct:
+            by_struct[st] = [0, 0]
+        by_struct[st][0] += 1
+        if is_exact:
+            by_struct[st][1] += 1
+
+    elapsed = time.time() - t0
+    exact_match = n_exact / max(1, n_eq)
+    ter = total_edits / max(1, total_tokens)
+    ms_per_eq = (elapsed / max(1, n_eq)) * 1000.0
+
+    # Print summary table
+    print("\n=== P5b Evaluation Results ===")
     print(f"Atomic Held-Out Acc     : {atomic_acc * 100:.2f}% ({len(atomic_ds['y_test'])} symbols)")
     print(f"Structural Held-Out Acc : {struct_acc * 100:.2f}% ({len(struct_ds['y_test'])} layouts)")
-    return {"atomic_acc": atomic_acc, "struct_acc": struct_acc}
+    print(f"Full Equation ExactMatch: {exact_match * 100:.1f}% ({n_exact}/{n_eq} equations)")
+    print(f"Full Equation TER       : {ter * 100:.1f}% ({ms_per_eq:.1f} ms/eq)")
+    for st in sorted(by_struct.keys()):
+        cnt, hits = by_struct[st]
+        print(f"  {st:10s}: {hits / max(1, cnt) * 100:5.1f}% EM ({hits}/{cnt})")
+
+    return {
+        "atomic_acc": atomic_acc,
+        "struct_acc": struct_acc,
+        "exact_match": exact_match,
+        "ter": ter,
+    }
 
 
 # Parses CLI arguments to train, save, load, test, or predict with P5b
