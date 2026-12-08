@@ -1,14 +1,24 @@
-# Python 3.12 requirements for dataset loading and ML pipelines
+# Python 3.12 requirements for app_crop.py and p5b_pipeline.py
 # Install with: python3.12 -m pip install -r requirements.txt
+#
+# Note: app_crop.py also needs tkinter. It comes with the standard library but
+# is packaged separately on some systems (e.g. `brew install python-tk@3.12`
+# on macOS Homebrew, `apt install python3.12-tk` on Debian/Ubuntu).
 
-# Numerics / image processing (svm_model.py, prop_model.py, load_dataset_simple.py)
+# Numerics / image processing (p5b_pipeline.py, load_dataset_simple.py, app_crop.py)
 numpy>=1.26.4,<3.0.0
 opencv-python>=4.9.0,<6.0.0
 scikit-image>=0.22.0,<1.0.0
 
-# K-Means, Logistic Regression, PCA, and SVM models
+# HOG + PCA + SVM model (p5b_pipeline.py)
 scikit-learn>=1.4.0,<2.0.0
 
-# MNIST / EMNIST download for training (load_dataset_simple.load_atomic_dataset)
+# GUI image display and plots (app_crop.py)
+Pillow>=10.1.0
+matplotlib>=3.8.0,<4.0.0
+
+# MNIST / EMNIST download for training (load_dataset_simple.load_atomic_dataset,
+# called by p5b_pipeline.py when training). Not needed just to run the GUI with
+# an existing p5b_model.pkl.
 torch>=2.2.0,<3.0.0
 torchvision>=0.17.0
