@@ -1,4 +1,4 @@
-# Image to LaTeX Converter GUI
+# Image to LaTeX Converter GUI with region/square selection
 # Layout: | Image | Convert | LaTeX (Preview + Editor) |
 
 import os
@@ -47,6 +47,11 @@ class ImageToLatexCropApp:
         self.offset_x = 0
         self.offset_y = 0
 
+        # Two corner coordinates of the selected box in original image pixels
+        self.sel_start = None
+        self.sel_end = None
+        self.drag_start_canvas = None
+        self.lock_square = tk.BooleanVar(value=False)
 
         # Font size for the LaTeX preview
         self.preview_font_size = 22
@@ -73,6 +78,8 @@ class ImageToLatexCropApp:
 
         style.configure("App.TFrame", background=self.BG_APP)
         style.configure("Title.TLabel", background=self.BG_SUBTLE, foreground=self.TEXT_DARK, font=(self.ui_font, 12, "bold"))
+        style.configure("Header.TCheckbutton", background=self.BG_SUBTLE, foreground=self.TEXT_GRAY, font=(self.ui_font, 9))
+        style.map("Header.TCheckbutton", background=[("active", self.BG_SUBTLE)])
 
         # Primary blue Convert button style
         style.configure(
@@ -134,13 +141,12 @@ class ImageToLatexCropApp:
         self.build_convert_column(container)
         self.build_latex_column(container)
 
-
-    # Builds the left column: file picker, image canvas, and footer
+    # Builds the left column: file picker, selection toolbar, image canvas, and footer
     # Params: parent is the main 3-column container
     def build_image_column(self, parent):
         card = self.make_card(parent)
         card.grid(row=0, column=0, sticky="nsew")
-        card.rowconfigure(1, weight=1)
+        card.rowconfigure(2, weight=1)
         card.columnconfigure(0, weight=1)
 
         # Header row with title and Choose/Clear buttons
@@ -156,16 +162,33 @@ class ImageToLatexCropApp:
         ttk.Button(btns, text="Choose Image...", style="Secondary.TButton", command=self.pick_image).pack(side=tk.LEFT)
         tk.Frame(card, bg=self.BORDER, height=1).grid(row=0, column=0, sticky="sew")
 
-        # Main image canvas supporting resize and click-to-open
-        self.image_canvas = tk.Canvas(card, bg=self.BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
-        self.image_canvas.grid(row=1, column=0, sticky="nsew", padx=12, pady=12)
-        self.image_canvas.bind("<Configure>", self.on_canvas_resize)
-        self.image_canvas.bind("<ButtonPress-1>", self.on_canvas_click)
+        # Selection toolbar row with hint, 1:1 square toggle, and Clear Selection button
+        sel_bar = tk.Frame(card, bg=self.BG_SUBTLE, padx=12, pady=6)
+        sel_bar.grid(row=1, column=0, sticky="ew")
+        sel_bar.columnconfigure(0, weight=1)
 
-        # Footer displaying filename and image size
+        self.hint_var = tk.StringVar(value="Drag on image to select a box (optional)")
+        tk.Label(sel_bar, textvariable=self.hint_var, bg=self.BG_SUBTLE, fg=self.TEXT_MUTED, font=(self.ui_font, 9)).grid(row=0, column=0, sticky="w")
+
+        sel_btns = tk.Frame(sel_bar, bg=self.BG_SUBTLE)
+        sel_btns.grid(row=0, column=1, sticky="e")
+        ttk.Checkbutton(sel_btns, text="Lock 1:1 square", variable=self.lock_square, style="Header.TCheckbutton").pack(side=tk.LEFT, padx=(0, 8))
+        self.clear_sel_btn = ttk.Button(sel_btns, text="Clear Selection", style="Small.TButton", command=self.clear_selection, state=tk.DISABLED)
+        self.clear_sel_btn.pack(side=tk.LEFT)
+        tk.Frame(card, bg=self.BORDER, height=1).grid(row=1, column=0, sticky="sew")
+
+        # Main image canvas supporting resize and click-and-drag selection
+        self.image_canvas = tk.Canvas(card, bg=self.BG_CARD, highlightthickness=0, bd=0, cursor="hand2")
+        self.image_canvas.grid(row=2, column=0, sticky="nsew", padx=12, pady=12)
+        self.image_canvas.bind("<Configure>", self.on_canvas_resize)
+        self.image_canvas.bind("<ButtonPress-1>", self.on_mouse_down)
+        self.image_canvas.bind("<B1-Motion>", self.on_mouse_drag)
+        self.image_canvas.bind("<ButtonRelease-1>", self.on_mouse_up)
+
+        # Footer displaying filename, image size, and active selection size
         footer = tk.Frame(card, bg=self.BG_SUBTLE, padx=12, pady=7)
-        footer.grid(row=2, column=0, sticky="ew")
-        tk.Frame(card, bg=self.BORDER, height=1).grid(row=2, column=0, sticky="new")
+        footer.grid(row=3, column=0, sticky="ew")
+        tk.Frame(card, bg=self.BORDER, height=1).grid(row=3, column=0, sticky="new")
         self.info_var = tk.StringVar(value="No image selected")
         tk.Label(footer, textvariable=self.info_var, bg=self.BG_SUBTLE, fg=self.TEXT_MUTED, font=(self.ui_font, 10), anchor="w").pack(fill=tk.X)
 
@@ -281,10 +304,16 @@ class ImageToLatexCropApp:
         self.image = Image.open(path).convert("RGB")
         self.image_name = os.path.basename(path)
 
+        # Reset any old selection coordinates
+        self.sel_start = None
+        self.sel_end = None
+        self.drag_start_canvas = None
 
-        # Enable buttons and refresh display
+        # Enable buttons, switch cursor to crosshair, and refresh display
         self.clear_img_btn.configure(state=tk.NORMAL)
+        self.clear_sel_btn.configure(state=tk.DISABLED)
         self.convert_btn.configure(state=tk.NORMAL)
+        self.image_canvas.configure(cursor="crosshair")
         self.set_status("Ready to convert", self.TEXT_GRAY)
         self.update_labels()
         self.display_image()
@@ -294,23 +323,45 @@ class ImageToLatexCropApp:
         self.image = None
         self.image_name = ""
         self.photo = None
+        self.sel_start = None
+        self.sel_end = None
+        self.drag_start_canvas = None
 
         self.clear_img_btn.configure(state=tk.DISABLED)
+        self.clear_sel_btn.configure(state=tk.DISABLED)
         self.convert_btn.configure(state=tk.DISABLED)
+        self.image_canvas.configure(cursor="hand2")
         self.set_status("Select an image\nto begin", self.TEXT_MUTED)
         self.update_labels()
         self.display_image()
 
-    # Updates footer and center mode labels from current state
+    # Clears the active selection box so Convert uses the full image again
+    def clear_selection(self):
+        self.sel_start = None
+        self.sel_end = None
+        self.clear_sel_btn.configure(state=tk.DISABLED)
+        self.update_labels()
+        self.display_image()
+
+    # Updates footer, selection hint, and center mode labels from current state
     def update_labels(self):
         if self.image is None:
             self.info_var.set("No image selected")
+            self.hint_var.set("Drag on image to select a box (optional)")
             self.mode_var.set("")
             return
 
         w, h = self.image.size
-        self.info_var.set(f"{self.image_name}   \u2022   {w} \u00d7 {h} px")
-        self.mode_var.set("Full image")
+        if self.sel_start and self.sel_end:
+            sw = self.sel_end[0] - self.sel_start[0]
+            sh = self.sel_end[1] - self.sel_start[1]
+            self.info_var.set(f"{self.image_name}  ({w} \u00d7 {h})   \u2022   Selection: {sw} \u00d7 {sh} px")
+            self.hint_var.set(f"Box selected ({sw} \u00d7 {sh} px) — drag again to reselect")
+            self.mode_var.set(f"Selection\n({sw} \u00d7 {sh} px)")
+        else:
+            self.info_var.set(f"{self.image_name}   \u2022   {w} \u00d7 {h} px")
+            self.hint_var.set("Drag on image to select a box (optional)")
+            self.mode_var.set("Full image")
 
     # Updates the status label text and color in the center column
     # Params: text is the status string, color is a hex color
@@ -346,28 +397,138 @@ class ImageToLatexCropApp:
         self.photo = ImageTk.PhotoImage(resized)
         canvas.create_image(self.offset_x, self.offset_y, image=self.photo, anchor="nw")
 
+        # Redraw the selection rectangle on top if one is active
+        if self.sel_start and self.sel_end:
+            self.draw_selection_box(self.sel_start, self.sel_end)
+
+    # Draws the blue selection box, corner handles, and W x H badge on the image canvas
+    # Params: start is (x1, y1) and end is (x2, y2) in original image coordinates
+    def draw_selection_box(self, start, end):
+        canvas = self.image_canvas
+        canvas.delete("sel")
+
+        # Map the 2 image corners to canvas coordinates
+        cx1, cy1 = self.image_to_canvas(start[0], start[1])
+        cx2, cy2 = self.image_to_canvas(end[0], end[1])
+
+        # Draw outer blue border and inner white dashed border
+        canvas.create_rectangle(cx1, cy1, cx2, cy2, outline=self.BLUE, width=2, tags="sel")
+        canvas.create_rectangle(cx1 + 1, cy1 + 1, cx2 - 1, cy2 - 1, outline="#FFFFFF", width=1, dash=(4, 4), tags="sel")
+
+        # Draw small corner handles
+        r = 3.5
+        for hx, hy in ((cx1, cy1), (cx2, cy1), (cx1, cy2), (cx2, cy2)):
+            canvas.create_rectangle(hx - r, hy - r, hx + r, hy + r, fill="#FFFFFF", outline=self.BLUE, width=1.5, tags="sel")
+
+        # Draw pixel dimension badge near top-left corner
+        sw, sh = abs(end[0] - start[0]), abs(end[1] - start[1])
+        if sw >= 6 and sh >= 6:
+            badge_y = min(cy1, cy2) - 12 if min(cy1, cy2) >= 22 else min(cy1, cy2) + 14
+            txt = canvas.create_text(min(cx1, cx2) + 4, badge_y, text=f"{sw} \u00d7 {sh}", fill="#FFFFFF", font=(self.ui_font, 9, "bold"), anchor="w", tags="sel")
+            bbox = canvas.bbox(txt)
+            if bbox:
+                bg = canvas.create_rectangle(bbox[0] - 4, bbox[1] - 2, bbox[2] + 4, bbox[3] + 2, fill=self.BLUE, outline="", tags="sel")
+                canvas.tag_lower(bg, txt)
 
     # Redraws the image whenever the canvas is resized
     # Params: _event is the Tkinter Configure event
     def on_canvas_resize(self, _event):
         self.display_image()
 
+    # Converts a canvas point into clamped original image pixel coordinates
+    # Params: cx and cy are coordinates on the canvas
+    # Returns: tuple (ix, iy) in original image pixels
+    def canvas_to_image(self, cx, cy):
+        img_w, img_h = self.image.size
+        ix = max(0, min(img_w, int(round((cx - self.offset_x) / self.display_scale))))
+        iy = max(0, min(img_h, int(round((cy - self.offset_y) / self.display_scale))))
+        return ix, iy
 
-    # Opens the file picker if the user clicks on an empty canvas
-    # Params: _event is the Tkinter mouse press event
-    def on_canvas_click(self, _event):
+    # Converts original image pixel coordinates into canvas coordinates
+    # Params: ix and iy are coordinates in original image pixels
+    # Returns: tuple (cx, cy) on the canvas
+    def image_to_canvas(self, ix, iy):
+        return self.offset_x + ix * self.display_scale, self.offset_y + iy * self.display_scale
+
+    # Computes normalized (start, end) image corners from the drag anchor and mouse event
+    # Params: event is the Tkinter mouse event
+    # Returns: tuple ((x1, y1), (x2, y2)) in original image pixels
+    def get_drag_corners(self, event):
+        ax, ay = self.drag_start_canvas
+        cx, cy = self.canvas_to_image(event.x, event.y)
+        img_w, img_h = self.image.size
+
+        # Lock to a 1:1 square if checkbox is checked or Shift is held
+        if self.lock_square.get() or bool(event.state & 0x0001):
+            dx, dy = cx - ax, cy - ay
+            sx = 1 if dx >= 0 else -1
+            sy = 1 if dy >= 0 else -1
+            max_side = min((img_w - ax) if sx > 0 else ax, (img_h - ay) if sy > 0 else ay)
+            side = min(max(abs(dx), abs(dy)), max_side)
+            cx, cy = ax + sx * side, ay + sy * side
+
+        return (min(ax, cx), min(ay, cy)), (max(ax, cx), max(ay, cy))
+
+    # Starts a selection drag, or opens the file picker if no image is loaded
+    # Params: event is the Tkinter mouse press event
+    def on_mouse_down(self, event):
         if self.image is None:
             self.pick_image()
+            return
 
-    # Converts the loaded image and populates the LaTeX editor
+        # Record starting corner in original image pixel coordinates
+        self.drag_start_canvas = self.canvas_to_image(event.x, event.y)
+        self.image_canvas.delete("sel")
+
+    # Updates the live selection rectangle while the user drags the mouse
+    # Params: event is the Tkinter mouse motion event
+    def on_mouse_drag(self, event):
+        if self.image is None or self.drag_start_canvas is None:
+            return
+        start, end = self.get_drag_corners(event)
+        self.draw_selection_box(start, end)
+
+    # Finalizes the 2 corner coordinates on mouse release
+    # Params: event is the Tkinter mouse release event
+    def on_mouse_up(self, event):
+        if self.image is None or self.drag_start_canvas is None:
+            return
+
+        start, end = self.get_drag_corners(event)
+        self.drag_start_canvas = None
+
+        # Ignore tiny clicks; otherwise store the 2 edge coordinates
+        if (end[0] - start[0]) < 6 or (end[1] - start[1]) < 6:
+            self.clear_selection()
+            return
+
+        self.sel_start = start
+        self.sel_end = end
+        self.clear_sel_btn.configure(state=tk.NORMAL)
+        self.update_labels()
+        self.draw_selection_box(start, end)
+
+    # Crops the image in memory if a box is selected, converts it, and populates the editor
     def convert(self):
         if self.image is None:
             return
 
-        latex_result = self.converter(self.image)
+        # Crop using the 2 edge coordinates if selected, otherwise pass the full image
+        if self.sel_start and self.sel_end:
+            box = (self.sel_start[0], self.sel_start[1], self.sel_end[0], self.sel_end[1])
+            target_image = self.image.crop(box)
+            done_msg = "Converted selection!"
+        else:
+            target_image = self.image
+            done_msg = "Converted!"
+
+        # Feed the PIL Image directly into the converter function
+        latex_result = self.converter(target_image)
+
+        # Put returned LaTeX into the editor (triggers <<Modified>> to re-render preview)
         self.latex_editor.delete("1.0", tk.END)
         self.latex_editor.insert("1.0", latex_result)
-        self.set_status("Converted!", self.GREEN)
+        self.set_status(done_msg, self.GREEN)
 
     # Triggered whenever the text editor changes; re-renders the LaTeX preview
     # Params: _event is the Tkinter <<Modified>> event
