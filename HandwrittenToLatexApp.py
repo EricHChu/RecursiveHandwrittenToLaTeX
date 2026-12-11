@@ -4,6 +4,9 @@
 import os
 import sys
 import tkinter as tk
+import numpy as np
+import svm_model
+import prop_model
 from tkinter import filedialog, ttk
 from PIL import Image, ImageTk
 from matplotlib.figure import Figure
@@ -523,7 +526,15 @@ class ImageToLatexCropApp:
             done_msg = "Converted!"
 
         # Feed the PIL Image directly into the converter function
-        latex_result = self.converter(target_image)
+        #latex_result = self.converter(target_image)
+        img = np.asarray(target_image.convert("L"), dtype=np.float32) / 255.0
+        if float(np.median(img)) > 0.5:
+            img = 1.0 - img
+        max_val = float(img.max())
+        if max_val > 1e-6:
+            img = img / max_val
+        img = np.clip(img, 0.0, 1.0)
+        latex_result = self.converter(img)
 
         # Put returned LaTeX into the editor (triggers <<Modified>> to re-render preview)
         self.latex_editor.delete("1.0", tk.END)
@@ -588,8 +599,14 @@ class ImageToLatexCropApp:
 
 # Starts the Tkinter application
 def main():
+    #model = svm_model.train_model()
+    model1 = svm_model.load_model("svm_model.pkl")
+    model2 = prop_model.load_model("prop_model.pkl")
+    def predict_on_model(image):
+        return svm_model.predict_equation(model1, np.asarray(image))
+        #return prop_model.predict_equation(model2, np.asarray(image))
     root = tk.Tk()
-    ImageToLatexCropApp(root, converter=convert_image_to_latex)
+    ImageToLatexCropApp(root, converter=predict_on_model)
     root.mainloop()
 
 
